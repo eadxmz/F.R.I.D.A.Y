@@ -1,0 +1,20 @@
+# Rust build outputs
+/target/
+**/*.rs.bk
+*.pdb
+
+# Local runtime state & databases
+friday_memory.db
+friday_memory.db-shm
+friday_memory.db-wal
+assets/vault.zst
+models/*.bin
+*.wav
+
+# Secrets & local overrides
+.env
+.env.local
+
+# OS & editor junk
+.DS_Store
+Thumbs.db

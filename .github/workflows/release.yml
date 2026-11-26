@@ -1,0 +1,30 @@
+name: Build F.R.I.D.A.Y. Windows Release
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build size-optimized release binary
+        run: cargo build --release
+
+      - name: Upload friday.exe artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: friday-windows-x64
+          path: target/release/friday.exe

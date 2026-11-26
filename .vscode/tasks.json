@@ -1,0 +1,31 @@
+{
+    "version": "2.0.0",
+    "tasks": [
+        {
+            "label": "F.R.I.D.A.Y.: Release Build (Size Optimized)",
+            "type": "shell",
+            "command": "cargo build --release",
+            "group": {
+                "kind": "build",
+                "isDefault": true
+            },
+            "problemMatcher": ["$rustc"]
+        },
+        {
+            "label": "F.R.I.D.A.Y.: Run Release Binary",
+            "type": "shell",
+            "command": ".\\target\\release\\friday.exe",
+            "dependsOn": "F.R.I.D.A.Y.: Release Build (Size Optimized)"
+        },
+        {
+            "label": "F.R.I.D.A.Y.: Download Offline Irish Female Voice (~84 MB)",
+            "type": "shell",
+            "command": "powershell -ExecutionPolicy Bypass -File .\\scripts\\download_irish_voice.ps1"
+        },
+        {
+            "label": "F.R.I.D.A.Y.: Check RAM & CPU Footprint",
+            "type": "shell",
+            "command": "powershell -ExecutionPolicy Bypass -File .\\scripts\\check_footprint.ps1"
+        }
+    ]
+}
