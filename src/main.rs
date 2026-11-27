@@ -15,8 +15,8 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use windows::Win32::Foundation::RECT as WIN_RECT;
 use windows_sys::Win32::Graphics::Gdi::InvalidateRect;
-use windows_sys::Win32::UI::HiDpi::SetProcessDPIAware;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
+    SetProcessDPIAware,
     DispatchMessageW, GetMessageW, GetSystemMetrics, PostQuitMessage, ShowWindow,
     TranslateMessage, MSG, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_SHOWNOACTIVATE, WM_COMMAND,
     WM_HOTKEY, WM_TIMER,

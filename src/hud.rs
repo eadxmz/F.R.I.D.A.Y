@@ -14,6 +14,7 @@ use windows_sys::Win32::Graphics::Gdi::{
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT,
     RegisterHotKey, SetFocus, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_SPACE, VK_UP,
 };
 use windows_sys::Win32::UI::Shell::{
@@ -25,8 +26,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     PostQuitMessage, RegisterClassExW, SendMessageW, SetForegroundWindow,
     SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW,
     ShowWindow, TrackPopupMenu, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, GWLP_WNDPROC, HMENU,
-    HWND_TOPMOST, IDI_APPLICATION, LWA_ALPHA, LWA_COLORKEY, MF_SEPARATOR, MF_STRING, MOD_ALT,
-    MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, SM_CXSCREEN, SM_CYSCREEN, SWP_SHOWWINDOW, SW_HIDE,
+    HWND_TOPMOST, IDI_APPLICATION, LWA_ALPHA, LWA_COLORKEY, MF_SEPARATOR, MF_STRING, SM_CXSCREEN, SM_CYSCREEN, SWP_SHOWWINDOW, SW_HIDE,
     SW_SHOW, SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_APP, WM_CREATE,
     WM_CTLCOLOREDIT, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONUP, WM_PAINT, WM_RBUTTONUP, WM_TIMER,
     WNDCLASSEXW, WS_CHILD, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
@@ -85,7 +85,7 @@ pub struct HudState {
     pub visible: AtomicBool,
     pub palette_open: AtomicBool,
     pub listening: AtomicBool,
-    pub speaking: AtomicBool,
+    pub speaking: Arc<AtomicBool>,
     pub rms_level: AtomicU32,
     pub status_text: Mutex<String>,
     pub timer_text: Mutex<String>,
@@ -102,7 +102,7 @@ impl Default for HudState {
             visible: AtomicBool::new(true),
             palette_open: AtomicBool::new(false),
             listening: AtomicBool::new(false),
-            speaking: AtomicBool::new(false),
+            speaking: Arc::new(AtomicBool::new(false)),
             rms_level: AtomicU32::new(0.15_f32.to_bits()),
             status_text: Mutex::new("F.R.I.D.A.Y. // READY (Alt+Space)".to_string()),
             timer_text: Mutex::new(String::new()),
