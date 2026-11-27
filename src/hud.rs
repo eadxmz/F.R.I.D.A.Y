@@ -8,7 +8,8 @@ use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, CreateFontW, CreatePen, CreateRoundRectRgn, CreateSolidBrush, DeleteObject,
     EndPaint, FillRect, InvalidateRect, LineTo, MoveToEx, RoundRect, SelectObject, SetBkColor,
     SetBkMode, SetTextColor, SetWindowRgn, TextOutW, CLEARTYPE_QUALITY, DEFAULT_CHARSET,
-    DEFAULT_PITCH, FF_SWISS, FW_BOLD, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, TRANSPARENT,
+    DEFAULT_PITCH, FF_SWISS, FW_BOLD, HBRUSH, HDC, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID,
+    TRANSPARENT,
 };
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
@@ -20,16 +21,16 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CallWindowProcW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
-    GetCursorPos, GetSystemMetrics, GetWindowLongPtrW, GetWindowTextW, LoadIconW,
-    PostMessageW, PostQuitMessage, RegisterClassExW, SendMessageW, SetForegroundWindow,
+    GetCursorPos, GetSystemMetrics, GetWindowLongPtrW, GetWindowTextW, LoadIconW, PostMessageW,
+    PostQuitMessage, RegisterClassExW, SendMessageW, SetForegroundWindow,
     SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW,
-    ShowWindow, TrackPopupMenu, CS_HREDRAW, CS_VREDRAW, EM_SETSEL, ES_AUTOHSCROLL,
-    GWLP_USERDATA, GWLP_WNDPROC, HWND_TOPMOST, IDI_APPLICATION, LWA_ALPHA, LWA_COLORKEY,
-    MF_SEPARATOR, MF_STRING, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, SM_CXSCREEN,
-    SM_CYSCREEN, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN,
-    TPM_LEFTALIGN, WM_APP, WM_COMMAND, WM_CREATE, WM_CTLCOLOREDIT, WM_DESTROY, WM_KEYDOWN,
-    WM_LBUTTONUP, WM_PAINT, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_CHILD, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
+    ShowWindow, TrackPopupMenu, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, GWLP_WNDPROC, HMENU,
+    HWND_TOPMOST, IDI_APPLICATION, LWA_ALPHA, LWA_COLORKEY, MF_SEPARATOR, MF_STRING, MOD_ALT,
+    MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, SM_CXSCREEN, SM_CYSCREEN, SWP_SHOWWINDOW, SW_HIDE,
+    SW_SHOW, SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_APP, WM_CREATE,
+    WM_CTLCOLOREDIT, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONUP, WM_PAINT, WM_RBUTTONUP, WM_TIMER,
+    WNDCLASSEXW, WS_CHILD, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 use crate::gui_auto::UiElementTarget;
@@ -54,11 +55,16 @@ const PILL_W: i32 = 440;
 const PILL_H: i32 = 50;
 const PALETTE_W: i32 = 500;
 const PALETTE_H: i32 = 88;
-const EDIT_CTRL_ID: isize = 2001;
+const EDIT_CTRL_ID: usize = 2001;
+
+const EM_SETSEL: u32 = 0x00B1;
+const ES_AUTOHSCROLL: u32 = 0x0080;
+const WM_SETFONT: u32 = 0x0030;
 
 static ORIG_EDIT_PROC: AtomicIsize = AtomicIsize::new(0);
 static EDIT_HWND_GLOBAL: AtomicIsize = AtomicIsize::new(0);
 static HUD_HWND_GLOBAL: AtomicIsize = AtomicIsize::new(0);
+static EDIT_BRUSH_GLOBAL: AtomicIsize = AtomicIsize::new(0);
 
 #[repr(C)]
 struct AccentPolicy {
@@ -166,7 +172,7 @@ unsafe fn enable_acrylic_blur(hwnd: HWND) {
         type SetWcaFn = unsafe extern "system" fn(HWND, *mut WindowCompositionAttribData) -> i32;
         let set_wca: SetWcaFn = std::mem::transmute(func);
         let mut policy = AccentPolicy {
-            accent_state: 4, // ACCENT_ENABLE_ACRYLICBLURBEHIND
+            accent_state: 4,
             accent_flags: 2,
             gradient_color: 0xD8170F0B,
             animation_id: 0,
@@ -330,18 +336,20 @@ pub fn create_hud_window(state: Arc<HudState>) -> Result<HWND> {
         }
 
         HUD_HWND_GLOBAL.store(hwnd as isize, Ordering::Relaxed);
+        let edit_brush = CreateSolidBrush(0x0024_1812);
+        EDIT_BRUSH_GLOBAL.store(edit_brush as isize, Ordering::Relaxed);
 
         let edit_hwnd = CreateWindowExW(
             0,
             widestring::u16cstr!("EDIT").as_ptr(),
             widestring::u16cstr!("").as_ptr(),
-            WS_CHILD | (ES_AUTOHSCROLL as u32),
+            WS_CHILD | ES_AUTOHSCROLL,
             20,
             46,
             PALETTE_W - 40,
             26,
             hwnd,
-            EDIT_CTRL_ID as _,
+            EDIT_CTRL_ID as HMENU,
             hinstance,
             std::ptr::null(),
         );
@@ -361,10 +369,10 @@ pub fn create_hud_window(state: Arc<HudState>) -> Result<HWND> {
                 OUT_DEFAULT_PRECIS as u32,
                 0,
                 CLEARTYPE_QUALITY as u32,
-                (DEFAULT_PITCH | FF_SWISS) as u32,
+                (DEFAULT_PITCH as u32) | (FF_SWISS as u32),
                 widestring::u16cstr!("Segoe UI").as_ptr(),
             );
-            SendMessageW(edit_hwnd, 0x0030 /* WM_SETFONT */, edit_font as usize, 1);
+            SendMessageW(edit_hwnd, WM_SETFONT, edit_font as usize, 1);
             let prev = SetWindowLongPtrW(
                 edit_hwnd,
                 GWLP_WNDPROC,
@@ -470,7 +478,7 @@ unsafe extern "system" fn edit_subclass_proc(
                         let val = next_idx.map(|i| hist[i].as_str()).unwrap_or("");
                         let wide: Vec<u16> = val.encode_utf16().chain(std::iter::once(0)).collect();
                         SetWindowTextW(hwnd, wide.as_ptr());
-                        SendMessageW(hwnd, EM_SETSEL as u32, wide.len(), wide.len() as isize);
+                        SendMessageW(hwnd, EM_SETSEL, wide.len(), wide.len() as isize);
                     }
                 }
             }
@@ -478,9 +486,11 @@ unsafe extern "system" fn edit_subclass_proc(
         }
     }
 
+    type WndProcFn = unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT;
     let orig = ORIG_EDIT_PROC.load(Ordering::Relaxed);
     if orig != 0 {
-        CallWindowProcW(Some(std::mem::transmute(orig)), hwnd, msg, wparam, lparam)
+        let orig_fn: WndProcFn = std::mem::transmute(orig as usize);
+        CallWindowProcW(Some(orig_fn), hwnd, msg, wparam, lparam)
     } else {
         DefWindowProcW(hwnd, msg, wparam, lparam)
     }
@@ -556,14 +566,10 @@ unsafe extern "system" fn hud_wnd_proc(
             0
         }
         WM_CTLCOLOREDIT => {
-            let hdc = wparam as _;
+            let hdc = wparam as HDC;
             SetTextColor(hdc, 0x00FF_E666 as COLORREF);
             SetBkColor(hdc, 0x0024_1812 as COLORREF);
-            CreateSolidBrush(0x0024_1812) as isize
-        }
-        WM_COMMAND => {
-            PostMessageW(std::ptr::null_mut(), WM_COMMAND, wparam, lparam);
-            0
+            EDIT_BRUSH_GLOBAL.load(Ordering::Relaxed)
         }
         WM_KEYDOWN => {
             if wparam == VK_ESCAPE as usize {
@@ -601,7 +607,6 @@ unsafe extern "system" fn hud_wnd_proc(
             0
         }
         WM_TIMER => {
-            PostMessageW(std::ptr::null_mut(), WM_TIMER, wparam, lparam);
             let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const HudState;
             if !ptr.is_null() && (*ptr).visible.load(Ordering::Relaxed) {
                 InvalidateRect(hwnd, std::ptr::null(), 0);
@@ -667,7 +672,7 @@ unsafe extern "system" fn hud_wnd_proc(
                 OUT_DEFAULT_PRECIS as u32,
                 0,
                 CLEARTYPE_QUALITY as u32,
-                (DEFAULT_PITCH | FF_SWISS) as u32,
+                (DEFAULT_PITCH as u32) | (FF_SWISS as u32),
                 widestring::u16cstr!("Segoe UI").as_ptr(),
             );
             let old_font = SelectObject(hdc, font);
@@ -707,6 +712,10 @@ unsafe extern "system" fn hud_wnd_proc(
             0
         }
         WM_DESTROY => {
+            let brush = EDIT_BRUSH_GLOBAL.swap(0, Ordering::Relaxed) as HBRUSH;
+            if !brush.is_null() {
+                DeleteObject(brush);
+            }
             remove_system_tray_icon(hwnd);
             PostQuitMessage(0);
             0

@@ -213,25 +213,30 @@ impl LocalTtsEngine {
         let synth =
             SpeechSynthesizer::new().context("Failed to create WinRT SpeechSynthesizer")?;
         if let Ok(voices) = SpeechSynthesizer::AllVoices() {
+            let count = voices.Size().unwrap_or(0);
             let mut chosen = None;
-            for v in &voices {
-                let lang = v.Language().map(|l| l.to_string()).unwrap_or_default();
-                let is_female = v.Gender().map(|g| g == VoiceGender::Female).unwrap_or(false);
-                if lang.eq_ignore_ascii_case("en-IE") && is_female {
-                    chosen = Some(v);
-                    break;
-                }
-                if chosen.is_none() && lang.eq_ignore_ascii_case("en-IE") {
-                    chosen = Some(v);
+            for i in 0..count {
+                if let Ok(v) = voices.GetAt(i) {
+                    let lang = v.Language().map(|l| l.to_string()).unwrap_or_default();
+                    let is_female = v.Gender().map(|g| g == VoiceGender::Female).unwrap_or(false);
+                    if lang.eq_ignore_ascii_case("en-IE") && is_female {
+                        chosen = Some(v);
+                        break;
+                    }
+                    if chosen.is_none() && lang.eq_ignore_ascii_case("en-IE") {
+                        chosen = Some(v);
+                    }
                 }
             }
             if chosen.is_none() {
-                for v in &voices {
-                    let lang = v.Language().map(|l| l.to_string()).unwrap_or_default();
-                    let is_female = v.Gender().map(|g| g == VoiceGender::Female).unwrap_or(false);
-                    if lang.eq_ignore_ascii_case("en-GB") && is_female {
-                        chosen = Some(v);
-                        break;
+                for i in 0..count {
+                    if let Ok(v) = voices.GetAt(i) {
+                        let lang = v.Language().map(|l| l.to_string()).unwrap_or_default();
+                        let is_female = v.Gender().map(|g| g == VoiceGender::Female).unwrap_or(false);
+                        if lang.eq_ignore_ascii_case("en-GB") && is_female {
+                            chosen = Some(v);
+                            break;
+                        }
                     }
                 }
             }

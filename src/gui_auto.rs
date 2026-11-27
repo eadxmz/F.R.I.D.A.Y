@@ -225,16 +225,15 @@ pub fn find_uia_targets(query: &str) -> Result<Vec<UiElementTarget>> {
                                     || name.to_lowercase().contains(&query_lower)
                                 {
                                     let mut pt = POINT::default();
-                                    let mut got_pt = BOOL(0);
-                                    if el.GetClickablePoint(&mut pt, &mut got_pt).is_ok()
-                                        && got_pt.as_bool()
-                                    {
-                                        results.push(UiElementTarget {
-                                            index: results.len() + 1,
-                                            name,
-                                            center_x: pt.x,
-                                            center_y: pt.y,
-                                        });
+                                    if let Ok(got_pt) = el.GetClickablePoint(&mut pt) {
+                                        if got_pt.as_bool() {
+                                            results.push(UiElementTarget {
+                                                index: results.len() + 1,
+                                                name,
+                                                center_x: pt.x,
+                                                center_y: pt.y,
+                                            });
+                                        }
                                     }
                                 }
                             }
