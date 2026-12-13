@@ -1,5 +1,5 @@
 use anyhow::{bail, Result};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::Command;
@@ -10,12 +10,24 @@ use windows_sys::Win32::System::Registry::{
 };
 
 use crate::coach::MemoryStore;
+use crate::nlu::fuzzy_match_score;
 use crate::sys_gov::CREATE_NO_WINDOW;
 
 #[derive(Debug, Clone)]
 pub struct LaunchEntry {
     pub name: String,
+    pub display_name: String,
     pub target: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct LaunchMatch {
+    pub title: String,
+    pub subtitle: String,
+    pub category: &'static str,
+    pub execute_cmd: String,
+    pub icon_path: Option<String>,
+    pub score: f64,
 }
 
 pub struct UniversalLauncher {
@@ -68,8 +80,32 @@ impl UniversalLauncher {
         self.entries.len()
     }
 
+    pub fn grammar_terms(&self) -> Vec<String> {
+        let mut out = vec![
+            "study mode".into(),
+            "dev mode".into(),
+            "voice status".into(),
+            "trim ram".into(),
+            "analyze code".into(),
+            "health".into(),
+            "suggest".into(),
+            "mute".into(),
+            "unmute".into(),
+            "play".into(),
+            "pause".into(),
+        ];
+        for k in self.builtin_uris.keys() {
+            out.push(format!("open {}", k));
+        }
+        for e in self.entries.iter().take(80) {
+            out.push(format!("open {}", e.name));
+        }
+        out
+    }
+
     pub fn rebuild_index(&mut self, extra_portable_dirs: &[PathBuf]) {
         self.entries.clear();
+        let mut seen = HashSet::new();
         let mut roots: Vec<PathBuf> = Vec::new();
 
         if let Ok(pd) = std::env::var("ProgramData") {
@@ -96,20 +132,24 @@ impl UniversalLauncher {
                     .map(|s| s.to_lowercase());
                 if matches!(ext.as_deref(), Some("lnk") | Some("exe") | Some("url")) {
                     if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-                        self.entries.push(LaunchEntry {
-                            name: stem.to_lowercase(),
-                            target: path.to_string_lossy().into_owned(),
-                        });
+                        let key = stem.to_lowercase();
+                        if !key.contains("uninstall") && seen.insert(key.clone()) {
+                            self.entries.push(LaunchEntry {
+                                name: key,
+                                display_name: stem.to_string(),
+                                target: path.to_string_lossy().into_owned(),
+                            });
+                        }
                     }
                 }
             }
         }
 
-        self.index_registry_app_paths(HKEY_LOCAL_MACHINE);
-        self.index_registry_app_paths(HKEY_CURRENT_USER);
+        self.index_registry_app_paths(HKEY_LOCAL_MACHINE, &mut seen);
+        self.index_registry_app_paths(HKEY_CURRENT_USER, &mut seen);
     }
 
-    fn index_registry_app_paths(&mut self, hive: HKEY) {
+    fn index_registry_app_paths(&mut self, hive: HKEY, seen: &mut HashSet<String>) {
         let subkey = widestring::u16cstr!(r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths");
         unsafe {
             let mut hkey: HKEY = std::ptr::null_mut();
@@ -155,14 +195,18 @@ impl UniversalLauncher {
                         .trim_matches('"')
                         .to_string();
                         if !raw_path.is_empty() {
-                            let stem = sub_name
+                            let disp = sub_name
                                 .trim_end_matches(".exe")
                                 .trim_end_matches(".EXE")
-                                .to_lowercase();
-                            self.entries.push(LaunchEntry {
-                                name: stem,
-                                target: raw_path,
-                            });
+                                .to_string();
+                            let stem = disp.to_lowercase();
+                            if seen.insert(stem.clone()) {
+                                self.entries.push(LaunchEntry {
+                                    name: stem,
+                                    display_name: disp,
+                                    target: raw_path,
+                                });
+                            }
                         }
                     }
                     RegCloseKey(app_key);
@@ -194,6 +238,162 @@ impl UniversalLauncher {
             return Some(format!("https://{}", trimmed));
         }
         None
+    }
+
+    pub fn rank_matches(
+        &self,
+        raw_query: &str,
+        memory: Option<&MemoryStore>,
+        limit: usize,
+    ) -> Vec<LaunchMatch> {
+        let q = raw_query.trim();
+        let lower = q.to_lowercase();
+        let mut results: Vec<LaunchMatch> = Vec::new();
+
+        if q.is_empty() {
+            // Show top learned macros + routine / quick hints
+            if let Some(mem) = memory {
+                for (trig, seq) in mem.list_learned_macros().into_iter().take(3) {
+                    results.push(LaunchMatch {
+                        title: trig.clone(),
+                        subtitle: format!("Workflow: {}", seq),
+                        category: "MACRO",
+                        execute_cmd: trig,
+                        icon_path: None,
+                        score: 95.0,
+                    });
+                }
+            }
+            for (title, sub, cat, cmd) in [
+                ("analyze code", "Tree-sitter AST flaw scan + local clippy/ruff", "CODE", "analyze code"),
+                ("search rust memory safety", "Zero-history private DuckDuckGo + Wikipedia search", "SEARCH", "search rust memory safety"),
+                ("solve x^2 - 5x + 6 = 0", "Symbolic math, calculus, chemistry & units", "MATH", "solve x^2 - 5x + 6 = 0"),
+            ] {
+                if results.len() < limit {
+                    results.push(LaunchMatch {
+                        title: title.into(),
+                        subtitle: sub.into(),
+                        category: cat,
+                        execute_cmd: cmd.into(),
+                        icon_path: None,
+                        score: 50.0,
+                    });
+                }
+            }
+            return results;
+        }
+
+        // 1. Live STEM/Math preview
+        if let Some(solved) = crate::solver::try_solve(q) {
+            results.push(LaunchMatch {
+                title: solved.summary.clone(),
+                subtitle: "Press Enter for step-by-step derivation (copied)".into(),
+                category: "MATH",
+                execute_cmd: q.to_string(),
+                icon_path: None,
+                score: 200.0,
+            });
+        }
+
+        // 2. Direct URL preview
+        if let Some(url) = Self::normalize_url(q) {
+            results.push(LaunchMatch {
+                title: url.clone(),
+                subtitle: "Open URL in default browser".into(),
+                category: "URL",
+                execute_cmd: url,
+                icon_path: None,
+                score: 185.0,
+            });
+        }
+
+        // 3. Learned macros
+        if let Some(mem) = memory {
+            for (trig, seq) in mem.list_learned_macros() {
+                let s = fuzzy_match_score(&lower, &trig);
+                if s > 20.0 {
+                    results.push(LaunchMatch {
+                        title: trig.clone(),
+                        subtitle: format!("Learned workflow -> {}", seq),
+                        category: "MACRO",
+                        execute_cmd: trig,
+                        icon_path: None,
+                        score: s + 40.0,
+                    });
+                }
+            }
+        }
+
+        // 4. Builtin system tools
+        for (&name, &(exe, _)) in &self.builtin_uris {
+            let s = fuzzy_match_score(&lower, name);
+            if s > 28.0 {
+                results.push(LaunchMatch {
+                    title: name.to_string(),
+                    subtitle: format!("Windows system tool ({})", exe),
+                    category: "SYS",
+                    execute_cmd: name.to_string(),
+                    icon_path: None,
+                    score: s + 10.0,
+                });
+            }
+        }
+
+        // 5. Indexed applications with frecency & icon path
+        let app_q = lower
+            .strip_prefix("open ")
+            .or_else(|| lower.strip_prefix("launch "))
+            .unwrap_or(&lower)
+            .trim();
+        for e in &self.entries {
+            let s = fuzzy_match_score(app_q, &e.name);
+            if s > 28.0 {
+                let frecency = memory
+                    .map(|m| m.get_frecency_score(&e.target))
+                    .unwrap_or(0.0);
+                results.push(LaunchMatch {
+                    title: e.display_name.clone(),
+                    subtitle: e.target.clone(),
+                    category: "APP",
+                    execute_cmd: format!("open {}", e.name),
+                    icon_path: Some(e.target.clone()),
+                    score: s + frecency * 15.0,
+                });
+            }
+        }
+
+        // 6. Core command completions
+        let commands = [
+            ("analyze code", "Scan clipboard or file with Tree-sitter AST + linters", "CODE"),
+            ("search ", "Zero-history private web + Wikipedia + TextRank search", "SEARCH"),
+            ("edit ", "Autonomous DSP silence/beat video editor via FFmpeg", "VIDEO"),
+            ("study mode", "Mute distractions + start 50m Pomodoro focus block", "MODE"),
+            ("dev mode", "High performance plan + Terminal + VS Code", "MODE"),
+            ("voice status", "Inspect Piper Irish TTS & WASAPI offline STT", "VOICE"),
+            ("suggest", "Show routine mined from foreground habits", "HABIT"),
+            ("health", "Working-set RAM, system memory & battery", "SYS"),
+            ("quiz", "SM-2 spaced repetition review card", "VAULT"),
+            ("trim ram", "Flush working set pages to minimal RAM", "SYS"),
+        ];
+        for (cmd, desc, cat) in commands {
+            let s = fuzzy_match_score(&lower, cmd);
+            if s > 30.0 {
+                results.push(LaunchMatch {
+                    title: cmd.to_string(),
+                    subtitle: desc.to_string(),
+                    category: cat,
+                    execute_cmd: cmd.to_string(),
+                    icon_path: None,
+                    score: s + 5.0,
+                });
+            }
+        }
+
+        results.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
+        let mut dedup = HashSet::new();
+        results.retain(|m| dedup.insert(m.title.to_lowercase()));
+        results.truncate(limit);
+        results
     }
 
     pub fn launch(&self, raw_query: &str, memory: Option<&MemoryStore>) -> Result<String> {
@@ -229,15 +429,10 @@ impl UniversalLauncher {
             .entries
             .iter()
             .filter_map(|e| {
-                let base_score = if e.name == query {
-                    100.0
-                } else if e.name.starts_with(&query) {
-                    60.0
-                } else if e.name.contains(&query) {
-                    30.0
-                } else {
+                let base_score = fuzzy_match_score(&query, &e.name);
+                if base_score < 32.0 {
                     return None;
-                };
+                }
                 let frecency = memory
                     .map(|m| m.get_frecency_score(&e.target))
                     .unwrap_or(0.0);
@@ -255,11 +450,16 @@ impl UniversalLauncher {
             return Ok(res);
         }
 
-        let res = Self::spawn_target(&query, &[], as_admin)?;
-        if let Some(mem) = memory {
-            let _ = mem.record_launch(&query, &query);
+        // Only pass known exe/path to cmd start if it actually looks like an executable or path
+        if query.ends_with(".exe") || query.contains('\\') || query.contains('/') {
+            let res = Self::spawn_target(&query, &[], as_admin)?;
+            if let Some(mem) = memory {
+                let _ = mem.record_launch(&query, &query);
+            }
+            return Ok(res);
         }
-        Ok(res)
+
+        bail!("No indexed app, URL, or command matched '{}'", raw_query.trim())
     }
 
     fn spawn_target(target: &str, args: &[&str], as_admin: bool) -> Result<String> {

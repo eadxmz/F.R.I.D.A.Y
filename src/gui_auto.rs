@@ -1,5 +1,5 @@
 use anyhow::{bail, Context, Result};
-use windows::Win32::Foundation::{BOOL, HWND as WIN_HWND, LPARAM as WIN_LPARAM, POINT};
+use windows::Win32::Foundation::{BOOL, HWND as WIN_HWND, LPARAM as WIN_LPARAM, POINT, RECT};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
     COINIT_APARTMENTTHREADED,
@@ -9,8 +9,9 @@ use windows::Win32::UI::Accessibility::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetForegroundWindow, GetWindowTextW, IsWindowVisible, PostMessageW,
-    SetForegroundWindow, SetWindowPos, ShowWindow, HWND_TOP, SWP_SHOWWINDOW, SW_MAXIMIZE,
-    SW_MINIMIZE, SW_RESTORE, WM_CLOSE,
+    SetForegroundWindow, SetWindowPos, ShowWindow, SystemParametersInfoW, HWND_TOP,
+    SPI_GETWORKAREA, SWP_SHOWWINDOW, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WM_CLOSE,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP,
@@ -264,7 +265,7 @@ pub fn manage_window_by_title(partial_title: &str, action: &str) -> Result<Strin
             let len = GetWindowTextW(hwnd, &mut buf);
             if len > 0 {
                 let title = String::from_utf16_lossy(&buf[..len as usize]).to_lowercase();
-                if title.contains(ctx.needle) {
+                if title.contains(ctx.needle) && !title.contains("f.r.i.d.a.y.") {
                     *ctx.found = Some(hwnd);
                     return BOOL(0);
                 }
@@ -284,8 +285,21 @@ pub fn manage_window_by_title(partial_title: &str, action: &str) -> Result<Strin
     let hwnd = found_hwnd
         .with_context(|| format!("No visible window matching '{}'", partial_title))?;
 
-    let screen_w = unsafe { GetSystemMetrics(SM_CXSCREEN) };
-    let screen_h = unsafe { GetSystemMetrics(SM_CYSCREEN) };
+    let mut work = RECT::default();
+    unsafe {
+        let ok = SystemParametersInfoW(
+            SPI_GETWORKAREA,
+            0,
+            Some(&mut work as *mut RECT as *mut core::ffi::c_void),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        );
+        if ok.is_err() {
+            work.right = GetSystemMetrics(SM_CXSCREEN);
+            work.bottom = GetSystemMetrics(SM_CYSCREEN) - 44;
+        }
+    }
+    let work_w = work.right - work.left;
+    let work_h = work.bottom - work.top;
 
     unsafe {
         match action {
@@ -301,17 +315,17 @@ pub fn manage_window_by_title(partial_title: &str, action: &str) -> Result<Strin
             }
             "snap_left" => {
                 let _ = ShowWindow(hwnd, SW_RESTORE);
-                let _ = SetWindowPos(hwnd, HWND_TOP, 0, 0, screen_w / 2, screen_h - 40, SWP_SHOWWINDOW);
+                let _ = SetWindowPos(hwnd, HWND_TOP, work.left, work.top, work_w / 2, work_h, SWP_SHOWWINDOW);
             }
             "snap_right" => {
                 let _ = ShowWindow(hwnd, SW_RESTORE);
                 let _ = SetWindowPos(
                     hwnd,
                     HWND_TOP,
-                    screen_w / 2,
-                    0,
-                    screen_w / 2,
-                    screen_h - 40,
+                    work.left + work_w / 2,
+                    work.top,
+                    work_w / 2,
+                    work_h,
                     SWP_SHOWWINDOW,
                 );
             }

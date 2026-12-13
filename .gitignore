@@ -9,6 +9,8 @@ friday_memory.db-shm
 friday_memory.db-wal
 assets/vault.zst
 models/*.bin
+models/piper/
+tools/
 *.wav
 
 # Secrets & local overrides
