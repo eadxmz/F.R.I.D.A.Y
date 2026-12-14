@@ -54,8 +54,6 @@ powershell -ExecutionPolicy Bypass -File .\scripts\download_ffmpeg.ps1
 .\target\release\friday.exe
 ```
 
-You can also run `python setup_repo.py --test --build` (plus `--download-voice` / `--download-ffmpeg`).
-
 ---
 
 ## Hotkeys & Example Commands
