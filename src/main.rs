@@ -1,10 +1,12 @@
 #![windows_subsystem = "windows"]
 
+mod artcraft;
 mod coach;
 mod code_assist;
 mod gui_auto;
 mod hud;
 mod launcher;
+mod media_ctrl;
 mod nlu;
 mod observer;
 mod paths;
@@ -18,18 +20,19 @@ mod voice;
 
 use anyhow::Result;
 use chrono::Local;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::RECT as WIN_RECT;
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, GetMessageW, GetSystemMetrics, PostMessageW, PostQuitMessage,
-    SetProcessDPIAware, ShowWindow, TranslateMessage, MSG, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE,
-    SW_SHOWNOACTIVATE, WM_COMMAND, WM_HOTKEY,
+    DestroyWindow, DispatchMessageW, GetMessageW, GetSystemMetrics, PostMessageW, SetProcessDPIAware,
+    ShowWindow, TranslateMessage, MSG, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_SHOWNOACTIVATE,
+    WM_COMMAND, WM_HOTKEY,
 };
 
 enum WorkerJob {
@@ -40,6 +43,7 @@ enum WorkerJob {
     ForegroundSwitch(observer::ForegroundSwitchEvent),
     ClipboardUpdated(String),
     PomodoroTick,
+    SaveOrbPos(i32, i32),
     Shutdown,
 }
 
@@ -60,6 +64,67 @@ fn main() {
     }
 }
 
+#[inline]
+fn post_ui(hwnd_raw: isize, msg: u32) {
+    unsafe {
+        PostMessageW(hwnd_raw as windows_sys::Win32::Foundation::HWND, msg, 0, 0);
+    }
+}
+
+fn build_mic_permission_outcome(reason: String) -> router::CommandOutcome {
+    router::CommandOutcome::with_drawer(
+        "Microphone Access Required",
+        reason,
+        vec![
+            router::DrawerLine {
+                tag: "MIC".into(),
+                text: "Windows Privacy Settings currently block desktop apps from recording microphone audio."
+                    .into(),
+                action_cmd: None,
+            },
+            router::DrawerLine {
+                tag: "ACT".into(),
+                text: "Enable Microphone (Open Windows Privacy Settings)".into(),
+                action_cmd: Some("__open_mic_settings".into()),
+            },
+            router::DrawerLine {
+                tag: "ACT".into(),
+                text: "Retry Mic".into(),
+                action_cmd: Some("__retry_mic".into()),
+            },
+        ],
+    )
+}
+
+fn shutdown_subsystems(
+    obs_guard: &mut Option<observer::ForegroundObserver>,
+    voice_in: &voice::VoiceInputController,
+    tts: &Option<Arc<voice::LocalTtsEngine>>,
+    worker_tx: &mpsc::Sender<WorkerJob>,
+    worker_handle: &mut Option<thread::JoinHandle<()>>,
+    worker_done: &AtomicBool,
+) {
+    // Drop WinEventHook cleanly first
+    drop(obs_guard.take());
+    // Signal and stop WASAPI capture thread
+    voice_in.stop();
+    // Stop active Piper / OneCore TTS actor thread
+    if let Some(ref engine) = tts {
+        engine.shutdown();
+    }
+    // Bounded join (< 90 ms) on worker thread so Quit always finishes < 150 ms
+    let _ = worker_tx.send(WorkerJob::Shutdown);
+    let start = Instant::now();
+    while !worker_done.load(Ordering::Acquire) && start.elapsed() < Duration::from_millis(85) {
+        thread::sleep(Duration::from_millis(2));
+    }
+    if worker_done.load(Ordering::Acquire) {
+        if let Some(h) = worker_handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
 fn run() -> Result<()> {
     // 1. COM Apartment + Per-Monitor DPI v2 awareness + Single-Instance Guard
     unsafe {
@@ -71,14 +136,19 @@ fn run() -> Result<()> {
     let _instance_guard = sys_gov::SingleInstanceGuard::acquire("Global\\FRIDAY_LOCAL_CORE_V3")?;
     let app_paths = paths::AppPaths::resolve();
 
-    // 2. Initialize Direct2D/DirectComposition HUD, Overlay Grid & Offline Engines
+    // 2. Open SQLite memory early to restore persisted orb coordinates & discover ArtCraft apps
+    let memory = coach::MemoryStore::open(&app_paths.db_path)?;
+    let saved_orb_pos = memory.load_orb_position();
+    let artcraft = artcraft::ArtCraftSuite::discover();
+    let artcraft_entries = artcraft.launch_entries();
+
+    // 3. Initialize Direct2D/DirectComposition HUD, Overlay Grid & Offline Engines
     let hud_state = Arc::new(hud::HudState::default());
-    let hud_hwnd = hud::create_hud_window(hud_state.clone())?;
+    let hud_hwnd = hud::create_hud_window(hud_state.clone(), saved_orb_pos)?;
     let overlay_hwnd = hud::create_numbered_overlay(hud_state.clone())?;
 
-    let launcher = launcher::UniversalLauncher::new(&[]);
+    let launcher = launcher::UniversalLauncher::new(&artcraft_entries);
     let grammar_terms = launcher.grammar_terms();
-    let memory = coach::MemoryStore::open(&app_paths.db_path)?;
     let vault = coach::ZstdKnowledgeVault::load_or_seed(&app_paths.vault_path)?;
     memory.sync_vault_fts(vault.cards());
     let pomodoro = coach::PomodoroEngine::new();
@@ -93,20 +163,24 @@ fn run() -> Result<()> {
         .map(Arc::new);
     let voice_in = voice::VoiceInputController::new(grammar_terms);
 
-    let (_obs_guard, obs_rx) = observer::ForegroundObserver::install(hud_hwnd);
+    let (obs_guard_raw, obs_rx) = observer::ForegroundObserver::install(hud_hwnd);
+    let mut obs_guard = Some(obs_guard_raw);
     let ui_inbox = Arc::new(Mutex::new(UiInbox::default()));
 
-    // 3. Dedicated Background Worker Thread (keeps UI strictly 60 FPS, zero blocking!)
+    // 4. Dedicated Background Worker Thread (keeps UI strictly 60 FPS, zero blocking!)
     let (worker_tx, worker_rx) = mpsc::channel::<WorkerJob>();
-    {
+    let worker_done = Arc::new(AtomicBool::new(false));
+    let mut worker_handle = {
         let hud_state_w = hud_state.clone();
         let inbox_w = ui_inbox.clone();
         let tts_w = tts.clone();
+        let done_w = worker_done.clone();
         let hud_hwnd_raw = hud_hwnd as isize;
 
         let mut core = router::AssistantCore {
             paths: app_paths.clone(),
             launcher,
+            artcraft,
             vault,
             memory,
             pomodoro,
@@ -120,200 +194,228 @@ fn run() -> Result<()> {
             hud_state: hud_state_w.clone(),
         };
 
-        thread::Builder::new()
-            .name("friday-worker".into())
-            .spawn(move || {
-                let mut last_fg: Option<(String, i64)> = None;
+        Some(
+            thread::Builder::new()
+                .name("friday-worker".into())
+                .spawn(move || {
+                    let mut last_fg: Option<(String, i64)> = None;
 
-                while let Ok(job) = worker_rx.recv() {
-                    match job {
-                        WorkerJob::Shutdown => break,
-                        WorkerJob::RankQuery(q) => {
-                            let matches = core.launcher.rank_matches(&q, Some(&core.memory), 6);
-                            if let Ok(mut box_g) = inbox_w.lock() {
-                                box_g.ranked_matches = Some(matches);
-                            }
-                            unsafe {
-                                PostMessageW(std::ptr::null_mut(), hud::WM_APP_RESULT_READY, 0, 0);
-                            }
-                        }
-                        WorkerJob::ExecCommand(cmd_text) => {
-                            let progress_cb = |pct: f32, msg: String| {
-                                if let Ok(mut g) = hud_state_w.inner.lock() {
-                                    g.video_progress = Some((pct, msg));
+                    while let Ok(job) = worker_rx.recv() {
+                        match job {
+                            WorkerJob::Shutdown => break,
+                            WorkerJob::RankQuery(q) => {
+                                let matches = core.launcher.rank_matches(&q, Some(&core.memory), 6);
+                                if let Ok(mut box_g) = inbox_w.lock() {
+                                    box_g.ranked_matches = Some(matches);
                                 }
-                                unsafe {
-                                    PostMessageW(
-                                        hud_hwnd_raw as windows_sys::Win32::Foundation::HWND,
-                                        hud::WM_APP_VIDEO_PROGRESS,
-                                        0,
-                                        0,
-                                    );
-                                }
-                            };
-                            let outcome = match core.execute_command(&cmd_text, &progress_cb) {
-                                Ok(out) => {
-                                    if let Some(ref spoken) = out.spoken_text {
-                                        if let Some(ref engine) = tts_w {
-                                            let _ = engine.speak(spoken);
-                                        }
+                                post_ui(hud_hwnd_raw, hud::WM_APP_RESULT_READY);
+                            }
+                            WorkerJob::ExecCommand(cmd_text) => {
+                                let progress_cb = |pct: f32, msg: String| {
+                                    if let Ok(mut g) = hud_state_w.inner.lock() {
+                                        g.video_progress = Some((pct, msg));
                                     }
-                                    out
-                                }
-                                Err(err) => {
-                                    router::CommandOutcome::simple(format!("Error: {}", err))
-                                }
-                            };
-                            let pomo_on = core.pomodoro.is_active();
-                            if let Ok(mut box_g) = inbox_w.lock() {
-                                box_g.command_outcome = Some(outcome);
-                                box_g.pomo_active = Some(pomo_on);
-                            }
-                            unsafe {
-                                PostMessageW(std::ptr::null_mut(), hud::WM_APP_RESULT_READY, 0, 0);
-                            }
-                            sys_gov::trim_working_set();
-                        }
-                        WorkerJob::ScreenOcr => {
-                            let outcome = unsafe {
-                                let rect = WIN_RECT {
-                                    left: 0,
-                                    top: 0,
-                                    right: GetSystemMetrics(SM_CXSCREEN),
-                                    bottom: GetSystemMetrics(SM_CYSCREEN),
+                                    post_ui(hud_hwnd_raw, hud::WM_APP_VIDEO_PROGRESS);
                                 };
-                                match vision_ocr::capture_dxgi_region(rect)
-                                    .and_then(|(b, w, h)| vision_ocr::ocr_bgra_buffer(&b, w, h))
-                                {
-                                    Ok(text) if !text.trim().is_empty() => {
-                                        let _ = vision_ocr::write_clipboard_text(&text);
-                                        let lines = text
-                                            .lines()
-                                            .take(14)
-                                            .map(|l| router::DrawerLine {
-                                                tag: "OCR".into(),
-                                                text: l.to_string(),
-                                                action_cmd: None,
-                                            })
-                                            .collect();
-                                        router::CommandOutcome {
-                                            status_line: "Screen OCR copied to clipboard".into(),
-                                            spoken_text: Some("Screen text copied.".into()),
-                                            drawer_title: Some("Offline DXGI + WinRT OCR".into()),
-                                            drawer_lines: lines,
-                                            copy_payload: Some(text),
-                                            workflow_suggestion: None,
+                                let outcome = match core.execute_command(&cmd_text, &progress_cb) {
+                                    Ok(out) => {
+                                        if let Some(ref spoken) = out.spoken_text {
+                                            if let Some(ref engine) = tts_w {
+                                                let _ = engine.speak(spoken);
+                                            }
                                         }
+                                        out
                                     }
-                                    Ok(_) => router::CommandOutcome::simple("No text detected on screen."),
-                                    Err(e) => router::CommandOutcome::simple(format!("OCR failed: {}", e)),
+                                    Err(err) => {
+                                        router::CommandOutcome::simple(format!("Error: {}", err))
+                                    }
+                                };
+                                let pomo_on = core.pomodoro.is_active();
+                                if let Ok(mut box_g) = inbox_w.lock() {
+                                    box_g.command_outcome = Some(outcome);
+                                    box_g.pomo_active = Some(pomo_on);
                                 }
-                            };
-                            if let Ok(mut box_g) = inbox_w.lock() {
-                                box_g.command_outcome = Some(outcome);
+                                post_ui(hud_hwnd_raw, hud::WM_APP_RESULT_READY);
+                                sys_gov::trim_working_set();
                             }
-                            unsafe {
-                                PostMessageW(std::ptr::null_mut(), hud::WM_APP_RESULT_READY, 0, 0);
-                            }
-                            sys_gov::trim_working_set();
-                        }
-                        WorkerJob::DiagnoseError => {
-                            let clip = vision_ocr::read_clipboard_text().unwrap_or_default();
-                            let diag_text = if !clip.trim().is_empty() {
-                                clip
-                            } else {
-                                unsafe {
+                            WorkerJob::ScreenOcr => {
+                                let outcome = unsafe {
                                     let rect = WIN_RECT {
                                         left: 0,
                                         top: 0,
                                         right: GetSystemMetrics(SM_CXSCREEN),
                                         bottom: GetSystemMetrics(SM_CYSCREEN),
                                     };
-                                    vision_ocr::capture_dxgi_region(rect)
+                                    match vision_ocr::capture_dxgi_region(rect)
                                         .and_then(|(b, w, h)| vision_ocr::ocr_bgra_buffer(&b, w, h))
-                                        .unwrap_or_default()
+                                    {
+                                        Ok(text) if !text.trim().is_empty() => {
+                                            let _ = vision_ocr::write_clipboard_text(&text);
+                                            let lines = text
+                                                .lines()
+                                                .take(14)
+                                                .map(|l| router::DrawerLine {
+                                                    tag: "OCR".into(),
+                                                    text: l.to_string(),
+                                                    action_cmd: Some(format!(
+                                                        "__copy:{}",
+                                                        l.trim()
+                                                    )),
+                                                })
+                                                .collect();
+                                            router::CommandOutcome {
+                                                status_line: "Screen OCR copied to clipboard"
+                                                    .into(),
+                                                spoken_text: Some("Screen text copied.".into()),
+                                                drawer_title: Some(
+                                                    "Offline DXGI + WinRT OCR".into(),
+                                                ),
+                                                drawer_lines: lines,
+                                                copy_payload: Some(text),
+                                                workflow_suggestion: None,
+                                            }
+                                        }
+                                        Ok(_) => router::CommandOutcome::simple(
+                                            "No text detected on screen.",
+                                        ),
+                                        Err(e) => router::CommandOutcome::simple(format!(
+                                            "OCR failed: {}",
+                                            e
+                                        )),
+                                    }
+                                };
+                                if let Ok(mut box_g) = inbox_w.lock() {
+                                    box_g.command_outcome = Some(outcome);
                                 }
-                            };
-                            let outcome = if let Some(fix) = vision_ocr::diagnose_offline_traceback(&diag_text) {
-                                let _ = vision_ocr::write_clipboard_text(fix);
-                                if let Some(ref engine) = tts_w {
-                                    let _ = engine.speak(fix);
-                                }
-                                router::CommandOutcome::simple(format!("Fix copied: {}", fix))
-                            } else {
-                                let rep = code_assist::analyze_target_or_snippet(None, &diag_text);
-                                if !rep.findings.is_empty() {
-                                    let lines = rep
-                                        .findings
-                                        .iter()
-                                        .map(|f| router::DrawerLine {
-                                            tag: f.severity.tag().into(),
-                                            text: format!("L{}:{} [{}] {}", f.line, f.col, f.rule, f.message),
-                                            action_cmd: f.diff_patch.clone(),
-                                        })
-                                        .collect();
+                                post_ui(hud_hwnd_raw, hud::WM_APP_RESULT_READY);
+                                sys_gov::trim_working_set();
+                            }
+                            WorkerJob::DiagnoseError => {
+                                let clip = vision_ocr::read_clipboard_text().unwrap_or_default();
+                                let diag_text = if !clip.trim().is_empty() {
+                                    clip
+                                } else {
+                                    unsafe {
+                                        let rect = WIN_RECT {
+                                            left: 0,
+                                            top: 0,
+                                            right: GetSystemMetrics(SM_CXSCREEN),
+                                            bottom: GetSystemMetrics(SM_CYSCREEN),
+                                        };
+                                        vision_ocr::capture_dxgi_region(rect)
+                                            .and_then(|(b, w, h)| {
+                                                vision_ocr::ocr_bgra_buffer(&b, w, h)
+                                            })
+                                            .unwrap_or_default()
+                                    }
+                                };
+                                let outcome = if let Some(fix) =
+                                    vision_ocr::diagnose_offline_traceback(&diag_text)
+                                {
+                                    let _ = vision_ocr::write_clipboard_text(fix);
+                                    if let Some(ref engine) = tts_w {
+                                        let _ = engine.speak(fix);
+                                    }
+                                    router::CommandOutcome::with_drawer(
+                                        "Offline Error Diagnosis",
+                                        format!("Fix copied: {}", fix),
+                                        vec![router::DrawerLine {
+                                            tag: "FIX".into(),
+                                            text: fix.to_string(),
+                                            action_cmd: Some(format!("__copy:{}", fix)),
+                                        }],
+                                    )
+                                } else {
+                                    let rep =
+                                        code_assist::analyze_target_or_snippet(None, &diag_text);
+                                    let lines: Vec<router::DrawerLine> = if rep.findings.is_empty() {
+                                        vec![router::DrawerLine {
+                                            tag: "OK".into(),
+                                            text: "No AST flaws or known runtime tracebacks matched."
+                                                .into(),
+                                            action_cmd: None,
+                                        }]
+                                    } else {
+                                        rep.findings
+                                            .iter()
+                                            .map(|f| router::DrawerLine {
+                                                tag: f.severity.tag().into(),
+                                                text: format!(
+                                                    "L{}:{} [{}] {}",
+                                                    f.line, f.col, f.rule, f.message
+                                                ),
+                                                action_cmd: f
+                                                    .diff_patch
+                                                    .as_ref()
+                                                    .map(|p| format!("__copy:{}", p)),
+                                            })
+                                            .collect()
+                                    };
                                     router::CommandOutcome {
                                         status_line: rep.format_summary(),
                                         spoken_text: Some(rep.format_summary()),
-                                        drawer_title: Some(format!("AST Code Audit ({})", rep.language.name())),
+                                        drawer_title: Some(format!(
+                                            "AST Code Audit ({})",
+                                            rep.language.name()
+                                        )),
                                         drawer_lines: lines,
                                         copy_payload: rep.first_patch(),
                                         workflow_suggestion: None,
                                     }
-                                } else {
-                                    router::CommandOutcome::simple("No known error or AST flaw matched")
-                                }
-                            };
-                            if let Ok(mut box_g) = inbox_w.lock() {
-                                box_g.command_outcome = Some(outcome);
-                            }
-                            unsafe {
-                                PostMessageW(std::ptr::null_mut(), hud::WM_APP_RESULT_READY, 0, 0);
-                            }
-                            sys_gov::trim_working_set();
-                        }
-                        WorkerJob::ForegroundSwitch(ev) => {
-                            let now_epoch = Local::now().timestamp();
-                            let prev_ref = last_fg.as_ref().map(|(a, ts)| (a.as_str(), *ts));
-                            let _ = core.memory.record_foreground_switch(
-                                prev_ref,
-                                &ev.app_name,
-                                &ev.window_title,
-                            );
-                            last_fg = Some((ev.app_name, now_epoch));
-                        }
-                        WorkerJob::ClipboardUpdated(txt) => {
-                            core.clipboard_recent = Some(txt.clone());
-                            let _ = core.memory.pin_clip(&txt);
-                        }
-                        WorkerJob::PomodoroTick => {
-                            let (countdown, nudge) = core.pomodoro.tick();
-                            hud_state_w.set_timer(countdown);
-                            if let Some(alert) = nudge {
-                                if let Some(ref engine) = tts_w {
-                                    let _ = engine.speak(&alert);
-                                }
+                                };
                                 if let Ok(mut box_g) = inbox_w.lock() {
-                                    box_g.command_outcome = Some(router::CommandOutcome::simple(alert));
+                                    box_g.command_outcome = Some(outcome);
                                 }
+                                post_ui(hud_hwnd_raw, hud::WM_APP_RESULT_READY);
+                                sys_gov::trim_working_set();
                             }
-                            let pomo_on = core.pomodoro.is_active();
-                            if let Ok(mut box_g) = inbox_w.lock() {
-                                box_g.pomo_active = Some(pomo_on);
+                            WorkerJob::ForegroundSwitch(ev) => {
+                                let now_epoch = Local::now().timestamp();
+                                let prev_ref = last_fg.as_ref().map(|(a, ts)| (a.as_str(), *ts));
+                                let _ = core.memory.record_foreground_switch(
+                                    prev_ref,
+                                    &ev.app_name,
+                                    &ev.window_title,
+                                );
+                                last_fg = Some((ev.app_name, now_epoch));
                             }
-                            unsafe {
-                                PostMessageW(std::ptr::null_mut(), hud::WM_APP_RESULT_READY, 0, 0);
+                            WorkerJob::ClipboardUpdated(txt) => {
+                                core.clipboard_recent = Some(txt.clone());
+                                let _ = core.memory.pin_clip(&txt);
+                            }
+                            WorkerJob::PomodoroTick => {
+                                let (countdown, nudge) = core.pomodoro.tick();
+                                hud_state_w.set_timer(countdown);
+                                if let Some(alert) = nudge {
+                                    if let Some(ref engine) = tts_w {
+                                        let _ = engine.speak(&alert);
+                                    }
+                                    if let Ok(mut box_g) = inbox_w.lock() {
+                                        box_g.command_outcome =
+                                            Some(router::CommandOutcome::simple(alert));
+                                    }
+                                }
+                                let pomo_on = core.pomodoro.is_active();
+                                if let Ok(mut box_g) = inbox_w.lock() {
+                                    box_g.pomo_active = Some(pomo_on);
+                                }
+                                post_ui(hud_hwnd_raw, hud::WM_APP_RESULT_READY);
+                            }
+                            WorkerJob::SaveOrbPos(x, y) => {
+                                core.memory.save_orb_position(x, y);
                             }
                         }
                     }
-                }
-            })?;
-    }
+                    done_w.store(true, Ordering::Release);
+                })?,
+        )
+    };
 
     let mut overlay_visible = false;
     let mut last_clip = String::new();
+    let mut quitting = false;
 
-    // 4. Immediately trim startup working set (< 15-25 MB idle RAM)
+    // 5. Immediately trim startup working set (< 15-25 MB idle RAM)
     sys_gov::trim_working_set();
 
     let mut msg: MSG = unsafe { std::mem::zeroed() };
@@ -330,7 +432,18 @@ fn run() -> Result<()> {
                 }
                 hud::WM_EXEC_COMMAND => {
                     if let Some(cmd_text) = hud_state.take_pending_command() {
-                        let _ = worker_tx.send(WorkerJob::ExecCommand(cmd_text));
+                        if cmd_text.eq_ignore_ascii_case("quit")
+                            || cmd_text.eq_ignore_ascii_case("exit")
+                        {
+                            PostMessageW(
+                                std::ptr::null_mut(),
+                                hud::WM_APP_TRAY_CMD,
+                                hud::CMD_TRAY_QUIT,
+                                0,
+                            );
+                        } else {
+                            let _ = worker_tx.send(WorkerJob::ExecCommand(cmd_text));
+                        }
                     }
                 }
                 hud::WM_APP_RESULT_READY => {
@@ -347,15 +460,37 @@ fn run() -> Result<()> {
                         hud_state.set_matches(hud_hwnd, m);
                     }
                     if let Some(out) = outcome {
-                        hud_state.apply_outcome(hud_hwnd, out);
+                        if out.status_line == "__toggle_game_lock" {
+                            hud::toggle_game_lock(hud_hwnd, &hud_state);
+                        } else {
+                            hud_state.apply_outcome(hud_hwnd, out);
+                        }
                     }
                     if let Some(ve) = voice_err {
                         hud_state.listening.store(false, Ordering::Relaxed);
-                        hud_state.set_status(ve);
-                        hud::start_anim_if_needed(hud_hwnd, &hud_state);
+                        if ve.starts_with("MIC_DENIED") || ve.starts_with("MIC_NO_DEVICE") {
+                            let clean_msg = ve
+                                .split_once(':')
+                                .map(|(_, r)| r.trim().to_string())
+                                .unwrap_or_else(|| ve.clone());
+                            hud_state.apply_outcome(
+                                hud_hwnd,
+                                build_mic_permission_outcome(clean_msg),
+                            );
+                        } else {
+                            hud_state.set_status(ve);
+                            hud::start_anim_if_needed(hud_hwnd, &hud_state);
+                        }
                     }
                     if let Some(active) = pomo_active {
                         hud::sync_pomo_timer(hud_hwnd, active);
+                    }
+                }
+                hud::WM_APP_ORB_MOVED => {
+                    if let Ok(g) = hud_state.inner.lock() {
+                        if let Some(ox) = g.orb_x {
+                            let _ = worker_tx.send(WorkerJob::SaveOrbPos(ox, g.orb_y));
+                        }
                     }
                 }
                 hud::WM_APP_POMO_SYNC => {
@@ -387,9 +522,10 @@ fn run() -> Result<()> {
                         let _ = worker_tx.send(WorkerJob::ExecCommand(txt));
                     }
                 }
-                WM_COMMAND => match msg.wParam & 0xFFFF {
+                hud::WM_APP_TRAY_CMD | WM_COMMAND => match msg.wParam & 0xFFFF {
                     hud::CMD_TRAY_PALETTE => hud::open_command_palette(hud_hwnd, &hud_state),
                     hud::CMD_TRAY_TOGGLE_HUD => hud::toggle_hud_visibility(hud_hwnd, &hud_state),
+                    hud::CMD_TRAY_GAME_LOCK => hud::toggle_game_lock(hud_hwnd, &hud_state),
                     hud::CMD_TRAY_STUDY_MODE => {
                         let _ = worker_tx.send(WorkerJob::ExecCommand("study mode".into()));
                     }
@@ -402,20 +538,39 @@ fn run() -> Result<()> {
                     hud::CMD_TRAY_TRIM_RAM => {
                         sys_gov::trim_working_set();
                         let ws = sys_gov::get_working_set_mb();
-                        hud_state.set_status(format!("Working-Set Trimmed ({:.2} MB)", ws));
-                        hud::start_anim_if_needed(hud_hwnd, &hud_state);
+                        let out = router::CommandOutcome::with_drawer(
+                            "Memory Trim",
+                            format!("Working-Set trimmed to {:.2} MB", ws),
+                            vec![router::DrawerLine {
+                                tag: "RAM".into(),
+                                text: format!("Current process working set: {:.2} MB", ws),
+                                action_cmd: None,
+                            }],
+                        );
+                        hud_state.apply_outcome(hud_hwnd, out);
                     }
                     hud::CMD_TRAY_QUIT => {
-                        voice_in.stop();
-                        let _ = worker_tx.send(WorkerJob::Shutdown);
+                        quitting = true;
+                        shutdown_subsystems(
+                            &mut obs_guard,
+                            &voice_in,
+                            &tts,
+                            &worker_tx,
+                            &mut worker_handle,
+                            &worker_done,
+                        );
                         hud::remove_system_tray_icon(hud_hwnd);
-                        PostQuitMessage(0);
+                        DestroyWindow(overlay_hwnd);
+                        DestroyWindow(hud_hwnd);
                     }
                     _ => {}
                 },
                 WM_HOTKEY => match msg.wParam as i32 {
                     hud::HOTKEY_PALETTE_ID => {
                         hud::toggle_command_palette(hud_hwnd, &hud_state);
+                    }
+                    hud::HOTKEY_GAME_LOCK_ID => {
+                        hud::toggle_game_lock(hud_hwnd, &hud_state);
                     }
                     hud::HOTKEY_PTT_ID => {
                         if let Some(ref engine) = tts {
@@ -424,56 +579,65 @@ fn run() -> Result<()> {
                         if voice_in.is_active() {
                             voice_in.stop();
                             hud_state.listening.store(false, Ordering::Relaxed);
-                            hud_state.set_status("F.R.I.D.A.Y. // READY (Alt+Space)");
+                            hud_state.set_status("F.R.I.D.A.Y. // Ready");
                             hud::start_anim_if_needed(hud_hwnd, &hud_state);
                             sys_gov::trim_working_set();
                         } else {
-                            hud_state.listening.store(true, Ordering::Relaxed);
-                            hud_state.visible.store(true, Ordering::Relaxed);
-                            ShowWindow(hud_hwnd, SW_SHOWNOACTIVATE);
-                            hud_state.set_status("LISTENING (WASAPI 16kHz)...");
-                            hud::start_anim_if_needed(hud_hwnd, &hud_state);
-
-                            let hud_hwnd_raw = hud_hwnd as isize;
-                            let tts_clone = tts.clone();
-                            let state_clone = hud_state.clone();
-                            let inbox_clone = ui_inbox.clone();
-
-                            let on_barge = Arc::new(move || {
-                                if let Some(ref engine) = tts_clone {
-                                    engine.stop();
+                            match voice::check_microphone_permission() {
+                                voice::MicPermissionStatus::Denied(reason)
+                                | voice::MicPermissionStatus::NoDevice(reason) => {
+                                    hud_state.listening.store(false, Ordering::Relaxed);
+                                    hud_state.apply_outcome(
+                                        hud_hwnd,
+                                        build_mic_permission_outcome(reason),
+                                    );
                                 }
-                            });
-                            let on_rms = Arc::new(move |_rms: f32| {
-                                PostMessageW(
-                                    hud_hwnd_raw as windows_sys::Win32::Foundation::HWND,
-                                    hud::WM_APP_VOICE_RMS,
-                                    0,
-                                    0,
-                                );
-                            });
-                            let on_transcript = Arc::new(move |txt: String| {
-                                if let Ok(mut g) = state_clone.inner.lock() {
-                                    g.pending_voice_text = Some(txt);
-                                }
-                                PostMessageW(std::ptr::null_mut(), hud::WM_APP_VOICE_TEXT, 0, 0);
-                            });
-                            let on_err = Arc::new(move |err: String| {
-                                if let Ok(mut b) = inbox_clone.lock() {
-                                    b.voice_error = Some(err);
-                                }
-                                PostMessageW(std::ptr::null_mut(), hud::WM_APP_RESULT_READY, 0, 0);
-                            });
+                                voice::MicPermissionStatus::Allowed => {
+                                    hud_state.listening.store(true, Ordering::Relaxed);
+                                    if !hud_state.visible.load(Ordering::Relaxed) {
+                                        hud_state.visible.store(true, Ordering::Relaxed);
+                                        ShowWindow(hud_hwnd, SW_SHOWNOACTIVATE);
+                                    }
+                                    hud_state.set_status("LISTENING (WASAPI 16kHz)...");
+                                    hud::start_anim_if_needed(hud_hwnd, &hud_state);
 
-                            voice_in.start(
-                                app_paths.clone(),
-                                hud_state.rms_level.clone(),
-                                hud_state.speaking.clone(),
-                                on_barge,
-                                on_rms,
-                                on_transcript,
-                                on_err,
-                            );
+                                    let hud_hwnd_raw = hud_hwnd as isize;
+                                    let tts_clone = tts.clone();
+                                    let state_clone = hud_state.clone();
+                                    let inbox_clone = ui_inbox.clone();
+
+                                    let on_barge = Arc::new(move || {
+                                        if let Some(ref engine) = tts_clone {
+                                            engine.stop();
+                                        }
+                                    });
+                                    let on_rms = Arc::new(move |_rms: f32| {
+                                        post_ui(hud_hwnd_raw, hud::WM_APP_VOICE_RMS);
+                                    });
+                                    let on_transcript = Arc::new(move |txt: String| {
+                                        if let Ok(mut g) = state_clone.inner.lock() {
+                                            g.pending_voice_text = Some(txt);
+                                        }
+                                        post_ui(hud_hwnd_raw, hud::WM_APP_VOICE_TEXT);
+                                    });
+                                    let on_err = Arc::new(move |err: String| {
+                                        if let Ok(mut b) = inbox_clone.lock() {
+                                            b.voice_error = Some(err);
+                                        }
+                                        post_ui(hud_hwnd_raw, hud::WM_APP_RESULT_READY);
+                                    });
+
+                                    voice_in.start(
+                                        app_paths.clone(),
+                                        hud_state.rms_level.clone(),
+                                        hud_state.speaking.clone(),
+                                        on_barge,
+                                        on_rms,
+                                        on_transcript,
+                                        on_err,
+                                    );
+                                }
+                            }
                         }
                     }
                     hud::HOTKEY_SNIP_ID => {
@@ -498,7 +662,7 @@ fn run() -> Result<()> {
                             if let Ok(mut g) = hud_state.inner.lock() {
                                 g.overlay_targets.clear();
                             }
-                            hud_state.set_status("F.R.I.D.A.Y. // READY (Alt+Space)");
+                            hud_state.set_status("F.R.I.D.A.Y. // Ready");
                             sys_gov::trim_working_set();
                         }
                         hud::start_anim_if_needed(hud_hwnd, &hud_state);
@@ -509,6 +673,19 @@ fn run() -> Result<()> {
             }
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
+        }
+
+        if !quitting {
+            shutdown_subsystems(
+                &mut obs_guard,
+                &voice_in,
+                &tts,
+                &worker_tx,
+                &mut worker_handle,
+                &worker_done,
+            );
+            hud::remove_system_tray_icon(hud_hwnd);
+            DestroyWindow(overlay_hwnd);
         }
         CoUninitialize();
     }

@@ -35,15 +35,33 @@ impl AppPaths {
     }
 
     pub fn search_roots(&self) -> Vec<PathBuf> {
-        let mut roots = vec![self.exe_dir.clone()];
-        if let Some(p1) = self.exe_dir.parent() {
-            roots.push(p1.to_path_buf());
-            if let Some(p2) = p1.parent() {
-                roots.push(p2.to_path_buf());
+        let mut roots = Vec::new();
+        let mut cur: Option<&Path> = Some(self.exe_dir.as_path());
+        for _ in 0..7 {
+            if let Some(p) = cur {
+                if !roots.contains(&p.to_path_buf()) {
+                    roots.push(p.to_path_buf());
+                }
+                cur = p.parent();
+            } else {
+                break;
             }
         }
-        if self.data_dir != self.exe_dir {
+        if let Ok(cwd) = std::env::current_dir() {
+            if !roots.contains(&cwd) {
+                roots.push(cwd);
+            }
+        }
+        if !roots.contains(&self.data_dir) {
             roots.push(self.data_dir.clone());
+        }
+        if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+            if !local_app.trim().is_empty() {
+                let candidate = PathBuf::from(local_app).join("FRIDAY");
+                if !roots.contains(&candidate) {
+                    roots.push(candidate);
+                }
+            }
         }
         roots
     }

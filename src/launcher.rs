@@ -36,7 +36,7 @@ pub struct UniversalLauncher {
 }
 
 impl UniversalLauncher {
-    pub fn new(extra_portable_dirs: &[PathBuf]) -> Self {
+    pub fn new(extra_entries: &[LaunchEntry]) -> Self {
         let mut builtin_uris: HashMap<&'static str, (&'static str, &'static [&'static str])> =
             HashMap::new();
 
@@ -72,7 +72,7 @@ impl UniversalLauncher {
             entries: Vec::new(),
             builtin_uris,
         };
-        launcher.rebuild_index(extra_portable_dirs);
+        launcher.rebuild_index_with_extras(&[], extra_entries);
         launcher
     }
 
@@ -103,9 +103,20 @@ impl UniversalLauncher {
         out
     }
 
-    pub fn rebuild_index(&mut self, extra_portable_dirs: &[PathBuf]) {
+    pub fn rebuild_index_with_extras(
+        &mut self,
+        extra_portable_dirs: &[PathBuf],
+        extra_entries: &[LaunchEntry],
+    ) {
         self.entries.clear();
         let mut seen = HashSet::new();
+
+        for extra in extra_entries {
+            let key = extra.name.to_lowercase();
+            if seen.insert(key) {
+                self.entries.push(extra.clone());
+            }
+        }
         let mut roots: Vec<PathBuf> = Vec::new();
 
         if let Ok(pd) = std::env::var("ProgramData") {
@@ -410,19 +421,31 @@ impl UniversalLauncher {
         }
 
         if let Some(url) = Self::normalize_url(&query) {
-            let res = Self::spawn_target(&url, &[], false)?;
+            let _ = Self::spawn_target(&url, &[], false)?;
             if let Some(mem) = memory {
                 let _ = mem.record_launch(&query, &url);
             }
-            return Ok(res);
+            let domain = url
+                .trim_start_matches("https://")
+                .trim_start_matches("http://")
+                .trim_start_matches("www.")
+                .split('/')
+                .next()
+                .unwrap_or(&url);
+            return Ok(format!("Opening {}.", domain));
         }
 
         if let Some(&(exe, args)) = self.builtin_uris.get(query.as_str()) {
-            let res = Self::spawn_target(exe, args, as_admin)?;
+            let _ = Self::spawn_target(exe, args, as_admin)?;
             if let Some(mem) = memory {
                 let _ = mem.record_launch(&query, exe);
             }
-            return Ok(res);
+            let clean = title_case_app(&query);
+            return Ok(if as_admin {
+                format!("Opening {} as Administrator.", clean)
+            } else {
+                format!("Opening {}.", clean)
+            });
         }
 
         let mut candidates: Vec<(&LaunchEntry, f64)> = self
@@ -443,20 +466,25 @@ impl UniversalLauncher {
         candidates.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
 
         if let Some((best, _)) = candidates.first() {
-            let res = Self::spawn_target(&best.target, &[], as_admin)?;
+            let _ = Self::spawn_target(&best.target, &[], as_admin)?;
             if let Some(mem) = memory {
                 let _ = mem.record_launch(&query, &best.target);
             }
-            return Ok(res);
+            return Ok(format_open_announcement(&best.display_name, as_admin));
         }
 
         // Only pass known exe/path to cmd start if it actually looks like an executable or path
         if query.ends_with(".exe") || query.contains('\\') || query.contains('/') {
-            let res = Self::spawn_target(&query, &[], as_admin)?;
+            let _ = Self::spawn_target(&query, &[], as_admin)?;
             if let Some(mem) = memory {
                 let _ = mem.record_launch(&query, &query);
             }
-            return Ok(res);
+            let clean = std::path::Path::new(&query)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .map(clean_display_name)
+                .unwrap_or_else(|| "application".into());
+            return Ok(format!("Opening {}.", clean));
         }
 
         bail!("No indexed app, URL, or command matched '{}'", raw_query.trim())
@@ -505,5 +533,72 @@ impl UniversalLauncher {
             }
             _ => bail!("Unknown workspace mode: {}", mode),
         }
+    }
+}
+
+pub fn format_open_announcement(display_name: &str, as_admin: bool) -> String {
+    let clean = clean_display_name(display_name);
+    if as_admin {
+        format!("Opening {} as Administrator.", clean)
+    } else {
+        format!("Opening {}.", clean)
+    }
+}
+
+pub fn clean_display_name(raw: &str) -> String {
+    let mut base = raw.trim();
+    if base.contains('\\') || base.contains('/') {
+        if let Some(stem) = std::path::Path::new(base).file_stem().and_then(|s| s.to_str()) {
+            base = stem;
+        }
+    }
+    let trimmed = base
+        .trim()
+        .trim_end_matches(".lnk")
+        .trim_end_matches(".LNK")
+        .trim_end_matches(".exe")
+        .trim_end_matches(".EXE")
+        .trim_end_matches(".url")
+        .trim_end_matches(".URL")
+        .trim();
+    if trimmed.is_empty() {
+        "Application".into()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn title_case_app(s: &str) -> String {
+    s.split_whitespace()
+        .map(|w| {
+            let mut chs = w.chars();
+            match chs.next() {
+                Some(first) => format!("{}{}", first.to_uppercase(), chs.as_str()),
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clean_announcement_strips_paths_and_extensions() {
+        assert_eq!(clean_display_name("Zen.lnk"), "Zen");
+        assert_eq!(
+            clean_display_name(r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Zen.lnk"),
+            "Zen"
+        );
+        assert_eq!(
+            format_open_announcement(r"C:\Program Files\Zen Browser\zen.exe", false),
+            "Opening zen."
+        );
+        assert_eq!(
+            format_open_announcement("Visual Studio Code.lnk", true),
+            "Opening Visual Studio Code as Administrator."
+        );
     }
 }

@@ -25,8 +25,8 @@ use windows::Win32::Media::Audio::{
 };
 use windows::Win32::Media::Speech::{
     ISpRecoContext, ISpRecoGrammar, ISpRecoResult, ISpRecognizer, ISpStream, SpInprocRecognizer,
-    SpStream, SPEI_END_SR_STREAM, SPEI_RECOGNITION, SPEVENT, SPLO_STATIC,
-    SPRAF_Active, SPRAF_TopLevel, SPRS_ACTIVE, SPSTATEHANDLE,
+    SpStream, SPEI_END_SR_STREAM, SPEI_RECOGNITION, SPEVENT, SPLO_STATIC, SPRAF_Active,
+    SPRAF_TopLevel, SPRS_ACTIVE, SPSTATEHANDLE, SPWT_LEXICAL,
 };
 use windows::Win32::System::Com::StructuredStorage::CreateStreamOnHGlobal;
 use windows::Win32::System::Com::{
@@ -36,8 +36,10 @@ use windows::Win32::System::Com::{
 use windows::Win32::System::Threading::{
     CreateEventW, SetEvent, WaitForMultipleObjects, INFINITE,
 };
-use windows_sys::Win32::System::Memory::{
-    GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE,
+use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+use windows_sys::Win32::System::Registry::{
+    RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE,
+    KEY_READ,
 };
 
 use crate::paths::{AppPaths, PiperPaths};
@@ -46,6 +48,311 @@ use crate::sys_gov::CREATE_NO_WINDOW;
 // SPDFID_WaveFormatEx GUID: {C31ADBAE-527F-4FF5-A230-F62BB61FF70C}
 const SPDFID_WAVEFORMATEX_GUID: GUID =
     GUID::from_u128(0xc31adbae_527f_4ff5_a230_f62bb61ff70c);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MicPermissionStatus {
+    Allowed,
+    Denied(String),
+    NoDevice(String),
+}
+
+fn collapse_windows_paths_for_speech(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0;
+
+    let known_exts = [
+        ".lnk", ".exe", ".url", ".bat", ".cmd", ".txt", ".md", ".py", ".rs", ".mp4", ".mkv",
+        ".mp3", ".wav", ".pdf", ".png", ".jpg", ".json", ".toml", ".docx", ".xlsx", ".pptx",
+    ];
+
+    while i < raw.len() {
+        let is_drive_start = i + 2 < raw.len()
+            && bytes[i].is_ascii_alphabetic()
+            && bytes[i + 1] == b':'
+            && (bytes[i + 2] == b'\\' || bytes[i + 2] == b'/')
+            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric());
+
+        if is_drive_start {
+            // Find end of this path token (stopping before newline, quotes, next drive letter, or post-extension space)
+            let mut j = i + 3;
+            let mut last_sep = i + 2;
+            let mut ext_end: Option<usize> = None;
+
+            while j < raw.len() {
+                let b = bytes[j];
+                if b == b'\n' || b == b'\r' || b == b'"' || b == b'\'' || b == b'`' {
+                    break;
+                }
+                if j + 2 < raw.len()
+                    && j > i + 3
+                    && b.is_ascii_alphabetic()
+                    && bytes[j + 1] == b':'
+                    && (bytes[j + 2] == b'\\' || bytes[j + 2] == b'/')
+                    && bytes[j - 1].is_ascii_whitespace()
+                {
+                    break;
+                }
+                if b == b'\\' || b == b'/' {
+                    last_sep = j;
+                }
+                if b.is_ascii_whitespace() {
+                    let segment_after_sep = raw[last_sep + 1..j].to_ascii_lowercase();
+                    if known_exts.iter().any(|ext| segment_after_sep.ends_with(ext)) {
+                        ext_end = Some(j);
+                        break;
+                    }
+                    // If no more separators appear before the next sentence/line break, stop after the filename word
+                    let tail = &raw[j..];
+                    let next_line = tail.split('\n').next().unwrap_or(tail);
+                    if !next_line.contains('\\') && !next_line.contains('/') {
+                        break;
+                    }
+                }
+                // Advance to next UTF-8 boundary
+                let ch_len = raw[j..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+                j += ch_len;
+            }
+
+            let path_end = ext_end.unwrap_or(j);
+            let slice = raw[i..path_end].trim_end_matches(&['.', ',', ';', '!', '?'][..]);
+            let trailing_punct = &raw[i + slice.len()..path_end];
+
+            let stem = Path::new(slice)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("application");
+            out.push_str(stem);
+            out.push_str(trailing_punct);
+            i = path_end;
+            continue;
+        }
+
+        let ch = raw[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    out
+}
+
+pub fn sanitize_for_speech(raw: &str) -> String {
+    let path_collapsed = collapse_windows_paths_for_speech(raw);
+    let mut cleaned = String::with_capacity(path_collapsed.len());
+    for token in path_collapsed.split_whitespace() {
+        let stripped = token.trim_matches(&['`', '*', '\'', '"'][..]);
+        let no_ext = stripped
+            .trim_end_matches(".lnk")
+            .trim_end_matches(".LNK")
+            .trim_end_matches(".exe")
+            .trim_end_matches(".EXE")
+            .trim_end_matches(".url");
+        cleaned.push_str(no_ext);
+        cleaned.push(' ');
+    }
+
+    cleaned
+        .replace("->", " to ")
+        .replace("=>", " equals ")
+        .replace("//", " ")
+        .replace(['`', '*', '#', '|', '\\'], " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+pub fn check_microphone_permission() -> MicPermissionStatus {
+    // 1. Inspect Windows CapabilityAccessManager ConsentStore registry keys
+    if let Some(reason) = read_mic_consent_denied() {
+        return MicPermissionStatus::Denied(reason);
+    }
+
+    // 2. Probe live WASAPI capture endpoint initialization
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let probe = (|| -> MicPermissionStatus {
+            let Ok(enumerator) =
+                CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
+            else {
+                return MicPermissionStatus::NoDevice("Audio subsystem unavailable.".into());
+            };
+            let device = match enumerator.GetDefaultAudioEndpoint(eCapture, eConsole) {
+                Ok(d) => d,
+                Err(e) => {
+                    let hr = e.code().0 as u32;
+                    if hr == 0x8007_0005 {
+                        return MicPermissionStatus::Denied(
+                            "Windows blocked microphone access (E_ACCESSDENIED).".into(),
+                        );
+                    }
+                    return MicPermissionStatus::NoDevice(format!(
+                        "No active microphone found (0x{:08X}).",
+                        hr
+                    ));
+                }
+            };
+            let Ok(client) = device.Activate::<IAudioClient>(CLSCTX_ALL, None) else {
+                return MicPermissionStatus::Denied(
+                    "Unable to activate microphone capture client.".into(),
+                );
+            };
+            let wfx = WAVEFORMATEX {
+                wFormatTag: WAVE_FORMAT_PCM as u16,
+                nChannels: 1,
+                nSamplesPerSec: 16_000,
+                nAvgBytesPerSec: 32_000,
+                nBlockAlign: 2,
+                wBitsPerSample: 16,
+                cbSize: 0,
+            };
+            match client.Initialize(
+                AUDCLNT_SHAREMODE_SHARED,
+                AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+                400_000,
+                0,
+                &wfx,
+                None,
+            ) {
+                Ok(()) => MicPermissionStatus::Allowed,
+                Err(e) => {
+                    let hr = e.code().0 as u32;
+                    if hr == 0x8007_0005 {
+                        MicPermissionStatus::Denied(
+                            "Windows Microphone Privacy is set to Deny for desktop apps.".into(),
+                        )
+                    } else {
+                        MicPermissionStatus::NoDevice(format!(
+                            "Microphone capture could not start (0x{:08X}).",
+                            hr
+                        ))
+                    }
+                }
+            }
+        })();
+        CoUninitialize();
+        probe
+    }
+}
+
+fn read_mic_consent_denied() -> Option<String> {
+    let subkeys = [
+        (
+            HKEY_CURRENT_USER,
+            r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone",
+            "Windows Microphone access is turned off in Privacy Settings.",
+        ),
+        (
+            HKEY_CURRENT_USER,
+            r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone\NonPackaged",
+            "Let desktop apps access your microphone is turned off in Windows Privacy Settings.",
+        ),
+        (
+            HKEY_LOCAL_MACHINE,
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone",
+            "System-wide microphone access is disabled in Windows Privacy Settings.",
+        ),
+    ];
+
+    for (hive, subkey, msg) in subkeys {
+        if let Some(val) = read_reg_string(hive, subkey, "Value") {
+            if val.eq_ignore_ascii_case("Deny") {
+                return Some(msg.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn read_reg_string(hive: HKEY, subkey: &str, value_name: &str) -> Option<String> {
+    let sub_w: Vec<u16> = subkey.encode_utf16().chain(std::iter::once(0)).collect();
+    let val_w: Vec<u16> = value_name.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        let mut hkey: HKEY = std::ptr::null_mut();
+        if RegOpenKeyExW(hive, sub_w.as_ptr(), 0, KEY_READ, &mut hkey) != 0 {
+            return None;
+        }
+        let mut buf = [0u16; 128];
+        let mut bytes = (buf.len() * 2) as u32;
+        let status = RegQueryValueExW(
+            hkey,
+            val_w.as_ptr(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            buf.as_mut_ptr() as *mut u8,
+            &mut bytes,
+        );
+        RegCloseKey(hkey);
+        if status != 0 || bytes < 2 {
+            return None;
+        }
+        let len = (bytes as usize / 2).saturating_sub(1);
+        Some(String::from_utf16_lossy(&buf[..len]))
+    }
+}
+
+pub fn open_mic_privacy_settings() -> Result<()> {
+    Command::new("cmd")
+        .creation_flags(CREATE_NO_WINDOW)
+        .args(["/c", "start", "", "ms-settings:privacy-microphone"])
+        .spawn()
+        .context("Failed to open Windows Microphone Privacy Settings")?;
+    Ok(())
+}
+
+pub fn install_irish_voice_sync(paths: &AppPaths) -> Result<String> {
+    if let Some(existing) = paths.resolve_piper() {
+        return Ok(format!(
+            "Piper Irish female voice already ready ({}).",
+            existing.model.display()
+        ));
+    }
+
+    let target_dir = paths.data_dir.join("models").join("piper");
+    std::fs::create_dir_all(&target_dir)?;
+
+    let ps_script = format!(
+        r#"$ErrorActionPreference='Stop'; $d='{}';
+        $zip=Join-Path $d 'piper.zip';
+        if (!(Test-Path (Join-Path $d 'piper.exe'))) {{
+            Invoke-WebRequest -Uri 'https://github.com/rhasspy/piper/releases/download/2023.11.14-2/piper_windows_amd64.zip' -OutFile $zip;
+            Expand-Archive -Path $zip -DestinationPath $d -Force;
+            if (Test-Path (Join-Path $d 'piper')) {{
+                Move-Item -Path (Join-Path $d 'piper\*') -Destination $d -Force;
+                Remove-Item -Path (Join-Path $d 'piper') -Recurse -Force;
+            }}
+            Remove-Item -Path $zip -Force -ErrorAction SilentlyContinue;
+        }}
+        $onnx=Join-Path $d 'en_GB-jenny_dioco-medium.onnx';
+        $json=Join-Path $d 'en_GB-jenny_dioco-medium.onnx.json';
+        if (!(Test-Path $onnx)) {{
+            Invoke-WebRequest -Uri 'https://huggingface.co/rhasspy/piper-voices/resolve/v1.0.0/en/en_GB/jenny_dioco/medium/en_GB-jenny_dioco-medium.onnx?download=true' -OutFile $onnx;
+        }}
+        if (!(Test-Path $json)) {{
+            Invoke-WebRequest -Uri 'https://huggingface.co/rhasspy/piper-voices/resolve/v1.0.0/en/en_GB/jenny_dioco/medium/en_GB-jenny_dioco-medium.onnx.json?download=true' -OutFile $json;
+        }}"#,
+        target_dir.to_string_lossy().replace('\'', "''")
+    );
+
+    let out = Command::new("powershell")
+        .creation_flags(CREATE_NO_WINDOW)
+        .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", &ps_script])
+        .output()
+        .context("Failed to run Piper installer")?;
+
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        bail!("Piper download failed: {}", err.trim());
+    }
+
+    if let Some(installed) = paths.resolve_piper() {
+        Ok(format!(
+            "Installed offline Irish female voice ({}).",
+            installed.model.display()
+        ))
+    } else {
+        bail!("Piper installer finished but model files were not found.")
+    }
+}
 
 pub struct MfccWakeDetector {
     frame_len: usize,
@@ -216,28 +523,25 @@ pub struct LocalTtsEngine {
     tx: mpsc::Sender<TtsMsg>,
     active_seq: Arc<AtomicU64>,
     pub is_speaking: Arc<AtomicBool>,
-    piper: Option<PiperPaths>,
-    piper_sample_rate: u32,
+    pub last_error: Arc<Mutex<Option<String>>>,
+    actor_done: Arc<AtomicBool>,
+    worker: Mutex<Option<thread::JoinHandle<()>>>,
 }
 
 impl LocalTtsEngine {
     pub fn new(paths: &AppPaths, is_speaking: Arc<AtomicBool>) -> Result<Self> {
-        let piper = paths.resolve_piper();
-        let piper_sample_rate = piper
-            .as_ref()
-            .and_then(|p| p.config.as_ref())
-            .and_then(|cfg| read_piper_sample_rate(cfg))
-            .unwrap_or(22_050);
-
         let active_seq = Arc::new(AtomicU64::new(0));
+        let last_error = Arc::new(Mutex::new(None));
+        let actor_done = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::channel::<TtsMsg>();
 
-        let worker_piper = piper.clone();
+        let worker_paths = paths.clone();
         let worker_seq = active_seq.clone();
         let worker_speaking = is_speaking.clone();
-        let worker_sr = piper_sample_rate;
+        let worker_err = last_error.clone();
+        let worker_done = actor_done.clone();
 
-        thread::Builder::new()
+        let handle = thread::Builder::new()
             .name("friday-tts-actor".into())
             .spawn(move || {
                 unsafe {
@@ -249,21 +553,43 @@ impl LocalTtsEngine {
                     match msg {
                         TtsMsg::Shutdown => break,
                         TtsMsg::Speak { text, seq } => {
-                            if worker_seq.load(Ordering::SeqCst) != seq || text.trim().is_empty() {
+                            let spoken = sanitize_for_speech(&text);
+                            if worker_seq.load(Ordering::SeqCst) != seq || spoken.is_empty() {
                                 continue;
                             }
                             worker_speaking.store(true, Ordering::SeqCst);
 
                             let mut spoke = false;
-                            if let Some(ref pp) = worker_piper {
-                                if stream_piper_wasapi(pp, worker_sr, &text, &worker_seq, seq).is_ok()
-                                {
-                                    spoke = true;
+                            if let Some(pp) = worker_paths.resolve_piper() {
+                                let sr = pp
+                                    .config
+                                    .as_ref()
+                                    .and_then(|c| read_piper_sample_rate(c))
+                                    .unwrap_or(22_050);
+                                match stream_piper_wasapi(&pp, sr, &spoken, &worker_seq, seq) {
+                                    Ok(()) => {
+                                        spoke = true;
+                                        if let Ok(mut e) = worker_err.lock() {
+                                            *e = None;
+                                        }
+                                    }
+                                    Err(err) => {
+                                        if let Ok(mut e) = worker_err.lock() {
+                                            *e = Some(format!("Piper error: {}", err));
+                                        }
+                                    }
                                 }
                             }
+
                             if !spoke && worker_seq.load(Ordering::SeqCst) == seq {
                                 if let Some(ref mp) = player {
-                                    let _ = speak_winrt_fallback(mp, &text, &worker_seq, seq);
+                                    if let Err(err) =
+                                        speak_winrt_female_only(mp, &spoken, &worker_seq, seq)
+                                    {
+                                        if let Ok(mut e) = worker_err.lock() {
+                                            *e = Some(format!("TTS fallback: {}", err));
+                                        }
+                                    }
                                 }
                             }
 
@@ -278,6 +604,7 @@ impl LocalTtsEngine {
                 unsafe {
                     CoUninitialize();
                 }
+                worker_done.store(true, Ordering::Release);
             })
             .context("Failed to spawn TTS actor thread")?;
 
@@ -285,8 +612,9 @@ impl LocalTtsEngine {
             tx,
             active_seq,
             is_speaking,
-            piper,
-            piper_sample_rate,
+            last_error,
+            actor_done,
+            worker: Mutex::new(Some(handle)),
         })
     }
 
@@ -310,51 +638,90 @@ impl LocalTtsEngine {
         self.is_speaking.store(false, Ordering::SeqCst);
     }
 
-    pub fn status_summary(&self, paths: &AppPaths) -> String {
-        let piper_str = match &self.piper {
-            Some(p) => format!(
-                "Piper Jenny Dioco READY ({}, {} Hz raw PCM stream)",
-                p.model.display(),
-                self.piper_sample_rate
-            ),
-            None => "Piper Irish model not downloaded (run scripts/download_irish_voice.ps1); using WinRT OneCore fallback".into(),
-        };
-        let mut onecore_voices = Vec::new();
-        if let Ok(voices) = SpeechSynthesizer::AllVoices() {
-            let count = voices.Size().unwrap_or(0);
-            for i in 0..count {
-                if let Ok(v) = voices.GetAt(i) {
-                    let lang = v.Language().map(|l| l.to_string()).unwrap_or_default();
-                    let name = v.DisplayName().map(|n| n.to_string()).unwrap_or_default();
-                    if lang.starts_with("en-IE") || lang.starts_with("en-GB") {
-                        onecore_voices.push(format!("{} [{}]", name, lang));
-                    }
+    pub fn shutdown(&self) {
+        self.stop();
+        let _ = self.tx.send(TtsMsg::Shutdown);
+        let start = Instant::now();
+        while !self.actor_done.load(Ordering::Acquire)
+            && start.elapsed() < Duration::from_millis(45)
+        {
+            thread::sleep(Duration::from_millis(2));
+        }
+        if self.actor_done.load(Ordering::Acquire) {
+            if let Ok(mut w) = self.worker.lock() {
+                if let Some(h) = w.take() {
+                    let _ = h.join();
                 }
             }
         }
-        let whisper_str = match paths.resolve_whisper_model() {
-            Some(w) if cfg!(feature = "local-whisper") => format!("Whisper READY ({})", w.display()),
-            Some(w) => format!("Whisper model found at {} (rebuild with --features local-whisper to enable)", w.display()),
-            None => "Offline STT: WASAPI 16kHz -> Windows SAPI 5.4 offline grammar + dictation (0 MB)".into(),
+    }
+
+    pub fn status_summary(&self, paths: &AppPaths) -> String {
+        let piper_str = match paths.resolve_piper() {
+            Some(p) => {
+                let sr = p
+                    .config
+                    .as_ref()
+                    .and_then(|c| read_piper_sample_rate(c))
+                    .unwrap_or(22_050);
+                format!(
+                    "Piper Irish Female READY ({}, {} Hz WASAPI stream)",
+                    p.model.display(),
+                    sr
+                )
+            }
+            None => "Piper Irish model not installed yet (run 'setup voice' or scripts/download_irish_voice.ps1)".into(),
         };
+
+        let female_voices = list_female_winrt_voices();
+        let mic_status = match check_microphone_permission() {
+            MicPermissionStatus::Allowed => "Microphone READY (Windows Privacy Allowed)".into(),
+            MicPermissionStatus::Denied(r) => format!("Microphone BLOCKED: {}", r),
+            MicPermissionStatus::NoDevice(r) => format!("Microphone unavailable: {}", r),
+        };
+        let err_note = self
+            .last_error
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .unwrap_or_else(|| "None".into());
+
         format!(
-            "TTS: {}\nOneCore en-IE/en-GB voices: {}\nSTT: {}",
+            "TTS: {}\nFemale OneCore voices: {}\nMic: {}\nLast TTS note: {}",
             piper_str,
-            if onecore_voices.is_empty() {
-                "none found (default OS voice)".into()
+            if female_voices.is_empty() {
+                "None (Piper required for female Irish voice)".into()
             } else {
-                onecore_voices.join(", ")
+                female_voices.join(", ")
             },
-            whisper_str
+            mic_status,
+            err_note
         )
     }
 }
 
 impl Drop for LocalTtsEngine {
     fn drop(&mut self) {
-        self.stop();
-        let _ = self.tx.send(TtsMsg::Shutdown);
+        self.shutdown();
     }
+}
+
+pub fn list_female_winrt_voices() -> Vec<String> {
+    let mut out = Vec::new();
+    if let Ok(voices) = SpeechSynthesizer::AllVoices() {
+        let count = voices.Size().unwrap_or(0);
+        for i in 0..count {
+            if let Ok(v) = voices.GetAt(i) {
+                let is_female = v.Gender().map(|g| g == VoiceGender::Female).unwrap_or(false);
+                if is_female {
+                    let lang = v.Language().map(|l| l.to_string()).unwrap_or_default();
+                    let name = v.DisplayName().map(|n| n.to_string()).unwrap_or_default();
+                    out.push(format!("{} [{}]", name, lang));
+                }
+            }
+        }
+    }
+    out
 }
 
 fn read_piper_sample_rate(cfg: &Path) -> Option<u32> {
@@ -366,6 +733,44 @@ fn read_piper_sample_rate(cfg: &Path) -> Option<u32> {
         .map(|n| n as u32)
 }
 
+fn spawn_piper_raw_child(pp: &PiperPaths) -> Result<std::process::Child> {
+    let piper_dir = pp.exe.parent().unwrap_or_else(|| Path::new("."));
+    let mut cmd = Command::new(&pp.exe);
+    cmd.creation_flags(CREATE_NO_WINDOW)
+        .current_dir(piper_dir)
+        .args([
+            "--model",
+            pp.model.to_str().context("Non-UTF8 Piper model path")?,
+            "--output-raw",
+        ]);
+    let espeak_dir = piper_dir.join("espeak-ng-data");
+    if espeak_dir.exists() {
+        if let Some(es) = espeak_dir.to_str() {
+            cmd.args(["--espeak_data", es]);
+        }
+    }
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("Failed to spawn Piper TTS")
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn synthesize_piper_raw_pcm(pp: &PiperPaths, text: &str) -> Result<Vec<u8>> {
+    let mut child = spawn_piper_raw_child(pp)?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(text.as_bytes())?;
+        stdin.write_all(b"\n")?;
+    }
+    let out = child.wait_with_output()?;
+    if !out.status.success() || out.stdout.is_empty() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        bail!("Piper exited {:?}: {}", out.status.code(), err.trim());
+    }
+    Ok(out.stdout)
+}
+
 fn stream_piper_wasapi(
     pp: &PiperPaths,
     sample_rate: u32,
@@ -373,18 +778,7 @@ fn stream_piper_wasapi(
     active_seq: &Arc<AtomicU64>,
     my_seq: u64,
 ) -> Result<()> {
-    let mut child = Command::new(&pp.exe)
-        .creation_flags(CREATE_NO_WINDOW)
-        .args([
-            "--model",
-            pp.model.to_str().context("Non-UTF8 Piper model path")?,
-            "--output-raw",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .context("Failed to spawn Piper TTS")?;
+    let mut child = spawn_piper_raw_child(pp)?;
 
     if let Some(mut stdin) = child.stdin.take() {
         let _ = stdin.write_all(text.as_bytes());
@@ -392,6 +786,7 @@ fn stream_piper_wasapi(
     }
 
     let mut stdout = child.stdout.take().context("Missing Piper stdout")?;
+    let mut stderr = child.stderr.take();
 
     unsafe {
         let enumerator: IMMDeviceEnumerator =
@@ -409,7 +804,6 @@ fn stream_piper_wasapi(
             cbSize: 0,
         };
 
-        // 200 ms buffer (2_000_000 * 100ns)
         audio_client.Initialize(
             AUDCLNT_SHAREMODE_SHARED,
             AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
@@ -425,6 +819,7 @@ fn stream_piper_wasapi(
 
         let mut chunk = vec![0u8; 4096];
         let mut leftover = Vec::<u8>::new();
+        let mut total_bytes = 0usize;
         let mut interrupted = false;
 
         loop {
@@ -436,6 +831,7 @@ fn stream_piper_wasapi(
             if n == 0 {
                 break;
             }
+            total_bytes += n;
             leftover.extend_from_slice(&chunk[..n]);
             let aligned = leftover.len() - (leftover.len() % 2);
             if aligned == 0 {
@@ -476,7 +872,6 @@ fn stream_piper_wasapi(
             let _ = audio_client.Stop();
             let _ = audio_client.Reset();
         } else {
-            // Drain played samples cleanly, interruptible
             while audio_client.GetCurrentPadding().unwrap_or(0) > 0 {
                 if active_seq.load(Ordering::SeqCst) != my_seq {
                     let _ = audio_client.Stop();
@@ -487,46 +882,77 @@ fn stream_piper_wasapi(
             }
             let _ = audio_client.Stop();
         }
-        let _ = child.wait();
+
+        let status = child.wait()?;
+        if !interrupted && (!status.success() || total_bytes == 0) {
+            let mut err_str = String::new();
+            if let Some(ref mut se) = stderr {
+                let _ = se.read_to_string(&mut err_str);
+            }
+            bail!(
+                "Piper produced {} bytes (exit {:?}): {}",
+                total_bytes,
+                status.code(),
+                err_str.trim()
+            );
+        }
     }
 
     Ok(())
 }
 
-fn speak_winrt_fallback(
+pub(crate) fn is_rejected_male_voice(name: &str) -> bool {
+    let l = name.to_lowercase();
+    l.contains("david")
+        || l.contains("mark")
+        || l.contains("george")
+        || l.contains("richard")
+        || l.contains("sean")
+}
+
+fn speak_winrt_female_only(
     player: &MediaPlayer,
     text: &str,
     active_seq: &Arc<AtomicU64>,
     my_seq: u64,
 ) -> Result<()> {
     let synth = SpeechSynthesizer::new().context("SpeechSynthesizer::new failed")?;
-    if let Ok(voices) = SpeechSynthesizer::AllVoices() {
-        let count = voices.Size().unwrap_or(0);
-        let mut chosen = None;
-        for target_lang in ["en-IE", "en-GB"] {
-            for want_female in [true, false] {
-                for i in 0..count {
-                    if let Ok(v) = voices.GetAt(i) {
-                        let lang = v.Language().map(|l| l.to_string()).unwrap_or_default();
-                        let is_female = v.Gender().map(|g| g == VoiceGender::Female).unwrap_or(false);
-                        if lang.eq_ignore_ascii_case(target_lang) && (!want_female || is_female) {
-                            chosen = Some(v);
-                            break;
-                        }
-                    }
+    let voices = SpeechSynthesizer::AllVoices().context("Failed to enumerate OneCore voices")?;
+    let count = voices.Size().unwrap_or(0);
+
+    let mut chosen = None;
+
+    // Strict Female priority: en-IE Female -> en-GB Female -> en-* Female -> any Female
+    for pass in 0..4 {
+        for i in 0..count {
+            if let Ok(v) = voices.GetAt(i) {
+                let is_female = v.Gender().map(|g| g == VoiceGender::Female).unwrap_or(false);
+                let name = v.DisplayName().map(|n| n.to_string()).unwrap_or_default();
+                if !is_female || is_rejected_male_voice(&name) {
+                    continue;
                 }
-                if chosen.is_some() {
+                let lang = v.Language().map(|l| l.to_string()).unwrap_or_default().to_lowercase();
+                let matches = match pass {
+                    0 => lang == "en-ie",
+                    1 => lang == "en-gb",
+                    2 => lang.starts_with("en"),
+                    _ => true,
+                };
+                if matches {
+                    chosen = Some(v);
                     break;
                 }
             }
-            if chosen.is_some() {
-                break;
-            }
         }
-        if let Some(voice) = chosen {
-            let _ = synth.SetVoice(&voice);
+        if chosen.is_some() {
+            break;
         }
     }
+
+    let Some(female_voice) = chosen else {
+        bail!("No female Windows voice available; install Piper Irish female voice via 'setup voice'");
+    };
+    synth.SetVoice(&female_voice)?;
 
     let stream = synth.SynthesizeTextToStreamAsync(&HSTRING::from(text))?.get()?;
     let source = MediaSource::CreateFromStream(&stream, &stream.ContentType()?)?;
@@ -546,7 +972,9 @@ fn speak_winrt_fallback(
             .unwrap_or(MediaPlaybackState::None);
         if state == MediaPlaybackState::Playing {
             seen_playing = true;
-        } else if seen_playing && (state == MediaPlaybackState::Paused || state == MediaPlaybackState::None) {
+        } else if seen_playing
+            && (state == MediaPlaybackState::Paused || state == MediaPlaybackState::None)
+        {
             break;
         } else if start.elapsed() > Duration::from_millis(600) && state == MediaPlaybackState::None {
             break;
@@ -579,6 +1007,7 @@ impl VoiceInputController {
         self.active.load(Ordering::Relaxed)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn start(
         &self,
         paths: AppPaths,
@@ -591,7 +1020,8 @@ impl VoiceInputController {
     ) {
         self.stop();
 
-        let ev = unsafe { CreateEventW(None, true, false, None) }.unwrap_or(HANDLE(std::ptr::null_mut()));
+        let ev =
+            unsafe { CreateEventW(None, true, false, None) }.unwrap_or(HANDLE(std::ptr::null_mut()));
         let ev_raw = ev.0 as isize;
         if let Ok(mut g) = self.stop_event.lock() {
             *g = Some(ev_raw);
@@ -617,7 +1047,7 @@ impl VoiceInputController {
                 &*on_transcript,
             );
             if let Err(err) = res {
-                on_error(format!("Mic error: {}", err));
+                on_error(format!("{}", err));
             }
             active_flag.store(false, Ordering::SeqCst);
             rms_level.store(0.0_f32.to_bits(), Ordering::Relaxed);
@@ -677,7 +1107,7 @@ fn run_wasapi_capture_loop(
             CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
         let device = enumerator
             .GetDefaultAudioEndpoint(eCapture, eConsole)
-            .context("No microphone capture device available")?;
+            .context("MIC_NO_DEVICE: No microphone capture device found")?;
         let audio_client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
 
         let wfx = WAVEFORMATEX {
@@ -690,18 +1120,22 @@ fn run_wasapi_capture_loop(
             cbSize: 0,
         };
 
-        audio_client
-            .Initialize(
-                AUDCLNT_SHAREMODE_SHARED,
-                AUDCLNT_STREAMFLAGS_EVENTCALLBACK
-                    | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
-                    | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
-                1_000_000, // 100 ms buffer
-                0,
-                &wfx,
-                None,
-            )
-            .context("Failed to initialize 16kHz WASAPI capture")?;
+        if let Err(e) = audio_client.Initialize(
+            AUDCLNT_SHAREMODE_SHARED,
+            AUDCLNT_STREAMFLAGS_EVENTCALLBACK
+                | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
+                | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+            1_000_000,
+            0,
+            &wfx,
+            None,
+        ) {
+            let hr = e.code().0 as u32;
+            if hr == 0x8007_0005 {
+                bail!("MIC_DENIED: Windows blocked microphone access (E_ACCESSDENIED)");
+            }
+            bail!("MIC_ERROR: Failed to initialize WASAPI capture (0x{:08X})", hr);
+        }
 
         let audio_ev = CreateEventW(None, false, false, None)?;
         audio_client.SetEventHandle(audio_ev)?;
@@ -717,6 +1151,9 @@ fn run_wasapi_capture_loop(
         let mut in_speech = false;
         let mut last_voice_at = Instant::now();
         let mut last_rms_push = Instant::now();
+        let mut smoothed_rms = 0.0f32;
+        let mut pure_zero_packets = 0usize;
+        let mut any_nonzero_seen = false;
 
         while active_flag.load(Ordering::SeqCst) {
             let wait = WaitForMultipleObjects(&handles, false, INFINITE);
@@ -745,17 +1182,31 @@ fn run_wasapi_capture_loop(
                 if !is_silent && num_frames > 0 {
                     packet_i16 = std::slice::from_raw_parts(data_ptr as *const i16, num_frames as usize);
                     for &s in packet_i16 {
+                        if s != 0 {
+                            any_nonzero_seen = true;
+                        }
                         f32_scratch.push(s as f32 / 32768.0);
                     }
                 } else {
                     f32_scratch.resize(num_frames as usize, 0.0);
                 }
 
-                let rms = MfccWakeDetector::compute_rms(&f32_scratch);
+                if !any_nonzero_seen && (is_silent || packet_i16.iter().all(|&s| s == 0)) {
+                    pure_zero_packets += 1;
+                    if pure_zero_packets >= 120 {
+                        let _ = cap_client.ReleaseBuffer(num_frames);
+                        let _ = audio_client.Stop();
+                        let _ = CloseHandle(audio_ev);
+                        bail!("MIC_DENIED: Microphone stream is all-zeros (blocked by Windows Privacy or hardware mute)");
+                    }
+                }
+
+                let raw_rms = MfccWakeDetector::compute_rms(&f32_scratch);
+                smoothed_rms = smoothed_rms * 0.68 + raw_rms * 0.32;
                 let zcr = MfccWakeDetector::compute_zcr(&f32_scratch);
-                rms_level.store(rms.to_bits(), Ordering::Relaxed);
+                rms_level.store(smoothed_rms.to_bits(), Ordering::Relaxed);
                 if last_rms_push.elapsed() >= Duration::from_millis(33) {
-                    on_rms(rms);
+                    on_rms(smoothed_rms);
                     last_rms_push = Instant::now();
                 }
 
@@ -764,7 +1215,7 @@ fn run_wasapi_capture_loop(
                 }
                 let _ = detector.push_frame(&f32_scratch);
 
-                let vad_voiced = rms > 0.018 && (0.015..=0.48).contains(&zcr);
+                let vad_voiced = raw_rms > 0.018 && (0.015..=0.48).contains(&zcr);
                 if vad_voiced {
                     in_speech = true;
                     last_voice_at = Instant::now();
@@ -798,7 +1249,6 @@ fn run_wasapi_capture_loop(
             }
         }
 
-        // Flush remaining captured speech if PTT released mid-phrase
         if speech_buf.len() >= 4800 {
             let terms = terms_arc.lock().map(|g| g.clone()).unwrap_or_default();
             if let Some(txt) = transcribe_pcm_16k(paths, &speech_buf, &terms) {
@@ -832,7 +1282,9 @@ fn transcribe_pcm_16k(paths: &AppPaths, pcm_i16: &[i16], grammar_terms: &[String
         }
     }
 
-    recognize_winrt_fallback(grammar_terms).ok().filter(|s| !s.trim().is_empty())
+    recognize_winrt_fallback(grammar_terms)
+        .ok()
+        .filter(|s| !s.trim().is_empty())
 }
 
 fn recognize_pcm_offline_sapi(pcm_i16: &[i16], grammar_terms: &[String]) -> Result<String> {
@@ -853,10 +1305,7 @@ fn recognize_pcm_offline_sapi(pcm_i16: &[i16], grammar_terms: &[String]) -> Resu
         std::ptr::copy_nonoverlapping(pcm_bytes.as_ptr(), locked, pcm_bytes.len());
         GlobalUnlock(hmem);
 
-        let istream = CreateStreamOnHGlobal(
-            windows::Win32::Foundation::HGLOBAL(hmem),
-            true,
-        )?;
+        let istream = CreateStreamOnHGlobal(windows::Win32::Foundation::HGLOBAL(hmem), true)?;
         let sp_stream: ISpStream = CoCreateInstance(&SpStream, None, CLSCTX_ALL)?;
         let wfx = WAVEFORMATEX {
             wFormatTag: WAVE_FORMAT_PCM as u16,
@@ -876,7 +1325,6 @@ fn recognize_pcm_offline_sapi(pcm_i16: &[i16], grammar_terms: &[String]) -> Resu
         ctx.SetInterest(interest, interest)?;
         ctx.SetNotifyWin32Event()?;
 
-        // Load dynamic command grammar + offline dictation grammar
         let grammar: ISpRecoGrammar = ctx.CreateGrammar(1)?;
         let mut rule_handle = SPSTATEHANDLE::default();
         let rule_name: Vec<u16> = "FridayCmd\0".encode_utf16().collect();
@@ -901,7 +1349,7 @@ fn recognize_pcm_offline_sapi(pcm_i16: &[i16], grammar_terms: &[String]) -> Resu
                     SPSTATEHANDLE::default(),
                     PCWSTR(w.as_ptr()),
                     PCWSTR::null(),
-                    windows::Win32::Media::Speech::SPWT_LEXICAL,
+                    SPWT_LEXICAL,
                     1.0,
                     std::ptr::null(),
                 );
@@ -927,7 +1375,9 @@ fn recognize_pcm_offline_sapi(pcm_i16: &[i16], grammar_terms: &[String]) -> Resu
                     let result = ISpRecoResult::from_raw(ev.lParam.0 as *mut core::ffi::c_void);
                     let mut ptext = windows::core::PWSTR::null();
                     let mut attrs = 0u8;
-                    if result.GetText(0xFFFF_FFFF, 0xFFFF_FFFF, true, &mut ptext, Some(&mut attrs)).is_ok()
+                    if result
+                        .GetText(0xFFFF_FFFF, 0xFFFF_FFFF, true, &mut ptext, Some(&mut attrs))
+                        .is_ok()
                         && !ptext.is_null()
                     {
                         let txt = ptext.to_string().unwrap_or_default();
@@ -1016,11 +1466,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_sanitize_for_speech_strips_paths_and_extensions() {
+        let s = sanitize_for_speech(
+            "Opening C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\Zen.lnk",
+        );
+        assert_eq!(s, "Opening Zen");
+        assert!(!s.contains("ProgramData"));
+        assert!(!s.contains("lnk"));
+
+        let s2 = sanitize_for_speech(
+            "Opening C:\\Program Files (x86)\\Visual Studio Code\\Code.exe now.",
+        );
+        assert_eq!(s2, "Opening Code now.");
+    }
+
+    #[test]
+    fn test_piper_irish_female_synthesis() {
+        let paths = AppPaths::resolve();
+        if let Some(pp) = paths.resolve_piper() {
+            let pcm = synthesize_piper_raw_pcm(&pp, "Hello boss, all systems are online.").unwrap();
+            println!(
+                "Piper Irish female synthesized {} PCM bytes using {}",
+                pcm.len(),
+                pp.model.display()
+            );
+            assert!(pcm.len() > 8000, "Expected synthesized Irish female PCM bytes, got {}", pcm.len());
+        }
+    }
+
+    #[test]
     fn test_vad_rms_and_zcr_and_barge_in() {
         let silent = vec![0.0f32; 400];
         assert!(MfccWakeDetector::compute_rms(&silent) < 1e-6);
 
-        let tone: Vec<f32> = (0..400).map(|i| 0.25 * (2.0 * PI * 300.0 * i as f32 / 16000.0).sin()).collect();
+        let tone: Vec<f32> = (0..400)
+            .map(|i| 0.25 * (2.0 * PI * 300.0 * i as f32 / 16000.0).sin())
+            .collect();
         let rms = MfccWakeDetector::compute_rms(&tone);
         let zcr = MfccWakeDetector::compute_zcr(&tone);
         assert!(rms > 0.15);
@@ -1031,5 +1512,22 @@ mod tests {
             assert!(!det.check_barge_in(&tone, true));
         }
         assert!(det.check_barge_in(&tone, true));
+    }
+
+    #[test]
+    fn test_female_voice_filter_and_mic_permission_check() {
+        assert!(is_rejected_male_voice("Microsoft David Desktop"));
+        assert!(is_rejected_male_voice("Microsoft Mark"));
+        assert!(!is_rejected_male_voice("Microsoft Emily Online (Natural)"));
+        assert!(!is_rejected_male_voice("Microsoft Sonia"));
+
+        let status = check_microphone_permission();
+        println!("Live MicPermissionStatus: {:?}", status);
+        match status {
+            MicPermissionStatus::Allowed => {}
+            MicPermissionStatus::Denied(msg) | MicPermissionStatus::NoDevice(msg) => {
+                assert!(!msg.trim().is_empty());
+            }
+        }
     }
 }

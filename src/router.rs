@@ -4,11 +4,13 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
+use crate::artcraft::ArtCraftSuite;
 use crate::coach::{MemoryStore, PomodoroEngine, WorkflowSuggestion, ZstdKnowledgeVault};
 use crate::code_assist;
 use crate::gui_auto;
 use crate::hud::HudState;
 use crate::launcher::UniversalLauncher;
+use crate::media_ctrl;
 use crate::nlu::{parse_intent_plan, Intent};
 use crate::paths::AppPaths;
 use crate::private_search;
@@ -16,7 +18,7 @@ use crate::solver;
 use crate::sys_gov::{self, SafetySandbox};
 use crate::video_editor;
 use crate::vision_ocr;
-use crate::voice::LocalTtsEngine;
+use crate::voice::{self, LocalTtsEngine, MicPermissionStatus};
 
 #[derive(Debug, Clone)]
 pub struct DrawerLine {
@@ -47,11 +49,24 @@ impl CommandOutcome {
             workflow_suggestion: None,
         }
     }
+
+    pub fn with_drawer(title: impl Into<String>, status: impl Into<String>, lines: Vec<DrawerLine>) -> Self {
+        let s = status.into();
+        Self {
+            status_line: s.clone(),
+            spoken_text: (s.len() <= 140).then_some(s),
+            drawer_title: Some(title.into()),
+            drawer_lines: lines,
+            copy_payload: None,
+            workflow_suggestion: None,
+        }
+    }
 }
 
 pub struct AssistantCore {
     pub paths: AppPaths,
     pub launcher: UniversalLauncher,
+    pub artcraft: ArtCraftSuite,
     pub vault: ZstdKnowledgeVault,
     pub memory: MemoryStore,
     pub pomodoro: PomodoroEngine,
@@ -77,7 +92,7 @@ impl AssistantCore {
         }
         let lower = cmd.to_lowercase();
 
-        // Check special UI button commands ("accept_workflow:<trig>|<acts>", "rate_sm2:<id>:<q>", "render_pending_video")
+        // Special internal UI button actions
         if let Some(rest) = cmd.strip_prefix("__accept_workflow:") {
             if let Some((trig, acts)) = rest.split_once('|') {
                 self.memory.teach_macro(trig, acts)?;
@@ -104,13 +119,76 @@ impl AssistantCore {
                 return Ok(CommandOutcome::simple(res));
             }
         }
+        if cmd == "__open_mic_settings" {
+            voice::open_mic_privacy_settings()?;
+            return Ok(CommandOutcome::with_drawer(
+                "Microphone Access",
+                "Opened Windows Microphone Privacy Settings",
+                vec![
+                    DrawerLine {
+                        tag: "INFO".into(),
+                        text: "Turn ON 'Microphone access' and 'Let desktop apps access your microphone'.".into(),
+                        action_cmd: None,
+                    },
+                    DrawerLine {
+                        tag: "ACT".into(),
+                        text: "Retry Microphone Check Now".into(),
+                        action_cmd: Some("__retry_mic".into()),
+                    },
+                ],
+            ));
+        }
+        if cmd == "__retry_mic" {
+            return Ok(match voice::check_microphone_permission() {
+                MicPermissionStatus::Allowed => CommandOutcome::with_drawer(
+                    "Microphone Ready",
+                    "Microphone verified and ready (Ctrl+Space)",
+                    vec![DrawerLine {
+                        tag: "OK".into(),
+                        text: "WASAPI 16 kHz capture permission granted. Press Ctrl+Space or click the mic orb to talk.".into(),
+                        action_cmd: None,
+                    }],
+                ),
+                MicPermissionStatus::Denied(reason) | MicPermissionStatus::NoDevice(reason) => {
+                    CommandOutcome::with_drawer(
+                        "Microphone Access Required",
+                        "Microphone still blocked in Windows Settings",
+                        vec![
+                            DrawerLine { tag: "WARN".into(), text: reason, action_cmd: None },
+                            DrawerLine {
+                                tag: "ACT".into(),
+                                text: "Enable Microphone (Open Windows Privacy Settings)".into(),
+                                action_cmd: Some("__open_mic_settings".into()),
+                            },
+                            DrawerLine {
+                                tag: "ACT".into(),
+                                text: "Retry Mic".into(),
+                                action_cmd: Some("__retry_mic".into()),
+                            },
+                        ],
+                    )
+                }
+            });
+        }
+        if cmd == "__install_irish_voice" {
+            let msg = voice::install_irish_voice_sync(&self.paths)?;
+            return Ok(CommandOutcome::with_drawer(
+                "Irish Female Neural Voice",
+                msg.clone(),
+                vec![DrawerLine {
+                    tag: "OK".into(),
+                    text: msg,
+                    action_cmd: Some("voice test".into()),
+                }],
+            ));
+        }
 
-        // Check exact learned macro first
+        // Exact learned macro
         if let Some(sequence) = self.memory.lookup_exact_macro(&lower) {
             return self.execute_sequence(&sequence, on_video_progress);
         }
 
-        // Check learned alias correction
+        // Learned alias correction
         let effective = if let Some(corrected) = self.memory.lookup_correction(&lower) {
             corrected
         } else {
@@ -140,7 +218,6 @@ impl AssistantCore {
             return Err(err);
         }
 
-        // Auto-alias inference: if previous query failed within 10s, record confirmation
         let mut auto_note = None;
         if let Some((prev, when)) = self.last_failed_query.take() {
             if when.elapsed().as_secs() <= 10 && prev.to_lowercase() != lower {
@@ -151,7 +228,6 @@ impl AssistantCore {
             last_outcome.status_line = format!("{} ({})", last_outcome.status_line, note);
         }
 
-        // Periodically surface discovered Markov workflow suggestions
         if last_outcome.workflow_suggestion.is_none() {
             last_outcome.workflow_suggestion = self.memory.discover_workflow_suggestion();
         }
@@ -185,14 +261,14 @@ impl AssistantCore {
             Intent::TeachMacro { trigger, actions } => {
                 self.memory.teach_macro(&trigger, &actions)?;
                 Ok(CommandOutcome::simple(format!(
-                    "Learned '{}' -> {}",
-                    trigger, actions
+                    "Learned workflow '{}'.",
+                    trigger
                 )))
             }
             Intent::LearnAlias { typo, canonical } => {
                 self.memory.learn_correction(&typo, &canonical)?;
                 Ok(CommandOutcome::simple(format!(
-                    "Mapped '{}' -> '{}'",
+                    "Mapped '{}' to '{}'.",
                     typo, canonical
                 )))
             }
@@ -207,21 +283,27 @@ impl AssistantCore {
             Intent::ListLearned => {
                 let items = self.memory.list_learned_macros();
                 if items.is_empty() {
-                    return Ok(CommandOutcome::simple(
-                        "No learned rules yet. Try: 'whenever I say morning, open chrome and spotify'",
+                    return Ok(CommandOutcome::with_drawer(
+                        "Learned Workflows",
+                        "No taught workflows yet.",
+                        vec![DrawerLine {
+                            tag: "TIP".into(),
+                            text: "Try: 'whenever I say morning, open chrome and spotify'".into(),
+                            action_cmd: None,
+                        }],
                     ));
                 }
                 let lines = items
                     .iter()
                     .map(|(k, v)| DrawerLine {
                         tag: "MACRO".into(),
-                        text: format!("{}  ->  {}", k, v),
+                        text: format!("{} -> {}", k, v),
                         action_cmd: Some(k.clone()),
                     })
                     .collect();
                 Ok(CommandOutcome {
                     status_line: format!("{} learned workflow(s)", items.len()),
-                    spoken_text: None,
+                    spoken_text: Some(format!("You have {} learned workflows.", items.len())),
                     drawer_title: Some("Learned Workflows & Routines".into()),
                     drawer_lines: lines,
                     copy_payload: None,
@@ -236,22 +318,64 @@ impl AssistantCore {
                 } else if !routine.is_empty() {
                     format!("Usual for this hour: {}", routine.join(", "))
                 } else {
-                    "Still observing foreground habits—keep working normally!".into()
+                    "Still observing foreground habits—keep working normally.".into()
                 };
+                let mut lines: Vec<DrawerLine> = routine
+                    .into_iter()
+                    .map(|r| DrawerLine {
+                        tag: "HABIT".into(),
+                        text: r.clone(),
+                        action_cmd: Some(format!("open {}", r.trim_end_matches(".exe"))),
+                    })
+                    .collect();
+                if lines.is_empty() {
+                    lines.push(DrawerLine {
+                        tag: "INFO".into(),
+                        text: "Switch between apps normally; F.R.I.D.A.Y. mines recurring clusters automatically via SetWinEventHook (0% CPU).".into(),
+                        action_cmd: None,
+                    });
+                }
                 Ok(CommandOutcome {
                     status_line: msg.clone(),
                     spoken_text: Some(msg),
-                    drawer_title: (!routine.is_empty()).then_some("Habit Suggestions".into()),
-                    drawer_lines: routine
-                        .into_iter()
-                        .map(|r| DrawerLine {
-                            tag: "HABIT".into(),
-                            text: r.clone(),
-                            action_cmd: Some(format!("open {}", r.trim_end_matches(".exe"))),
-                        })
-                        .collect(),
+                    drawer_title: Some("Habit & Workflow Suggestions".into()),
+                    drawer_lines: lines,
                     copy_payload: None,
                     workflow_suggestion: sug,
+                })
+            }
+            Intent::ArtCraft { command } => {
+                let (summary, lines_raw) = self.artcraft.inspect_or_convert(&command)?;
+                let lines = lines_raw
+                    .into_iter()
+                    .map(|t| DrawerLine {
+                        tag: "CRAFT".into(),
+                        text: t,
+                        action_cmd: None,
+                    })
+                    .collect();
+                Ok(CommandOutcome {
+                    status_line: summary.clone(),
+                    spoken_text: Some(summary),
+                    drawer_title: Some("ArtCraft Suite".into()),
+                    drawer_lines: lines,
+                    copy_payload: None,
+                    workflow_suggestion: None,
+                })
+            }
+            Intent::MediaControl { action } => {
+                let msg = media_ctrl::execute_media_action(action)?;
+                Ok(CommandOutcome {
+                    status_line: msg.clone(),
+                    spoken_text: None, // Don't talk over the user's video/music!
+                    drawer_title: Some("Media Playback".into()),
+                    drawer_lines: vec![DrawerLine {
+                        tag: "MEDIA".into(),
+                        text: msg,
+                        action_cmd: None,
+                    }],
+                    copy_payload: None,
+                    workflow_suggestion: None,
                 })
             }
             Intent::SolveStem { query } => {
@@ -354,6 +478,22 @@ impl AssistantCore {
                         action_cmd: None,
                     });
                 }
+                if lines.is_empty() {
+                    lines.push(DrawerLine {
+                        tag: "OK".into(),
+                        text: if clip.trim().is_empty() {
+                            "Clipboard is empty. Copy code or pass a file path (e.g. 'analyze code src/main.rs').".into()
+                        } else {
+                            format!(
+                                "No AST flaws found in {} snippet (max complexity {} = {}).",
+                                report.language.name(),
+                                report.max_complexity.0,
+                                report.max_complexity.1
+                            )
+                        },
+                        action_cmd: None,
+                    });
+                }
                 let patch_copy = report.first_patch().or_else(|| tb.map(str::to_string));
                 let summary = report.format_summary();
                 Ok(CommandOutcome {
@@ -440,23 +580,70 @@ impl AssistantCore {
                 if let Some(phrase) = action.strip_prefix("say:") {
                     if let Some(ref engine) = self.tts {
                         engine.speak(phrase)?;
-                        return Ok(CommandOutcome::simple(format!("Speaking: {}", phrase)));
+                        return Ok(CommandOutcome::with_drawer(
+                            "Offline Irish TTS",
+                            format!("Speaking: {}", phrase),
+                            vec![DrawerLine {
+                                tag: "TTS".into(),
+                                text: phrase.to_string(),
+                                action_cmd: None,
+                            }],
+                        ));
                     }
                     return Ok(CommandOutcome::simple("Offline TTS engine unavailable."));
                 }
+                if matches!(action.as_str(), "setup voice" | "install voice" | "install irish voice") {
+                    let msg = voice::install_irish_voice_sync(&self.paths)?;
+                    return Ok(CommandOutcome::with_drawer(
+                        "Irish Female Voice Setup",
+                        msg.clone(),
+                        vec![DrawerLine {
+                            tag: "OK".into(),
+                            text: msg,
+                            action_cmd: Some("voice test".into()),
+                        }],
+                    ));
+                }
                 if action == "voice test" || action == "test voice" {
-                    let msg = "Top of the evening! F.R.I.D.A.Y. offline Irish voice pipeline is operational.";
+                    let msg = "Hello boss, all systems are online.";
                     if let Some(ref engine) = self.tts {
                         engine.speak(msg)?;
                     }
-                    return Ok(CommandOutcome::simple("Running offline Irish voice test..."));
+                    let status = self
+                        .tts
+                        .as_ref()
+                        .map(|e| e.status_summary(&self.paths))
+                        .unwrap_or_default();
+                    let mut lines: Vec<DrawerLine> = status
+                        .lines()
+                        .map(|l| DrawerLine {
+                            tag: "VOICE".into(),
+                            text: l.to_string(),
+                            action_cmd: None,
+                        })
+                        .collect();
+                    if self.paths.resolve_piper().is_none() {
+                        lines.push(DrawerLine {
+                            tag: "ACT".into(),
+                            text: "Install Offline Irish Female Voice (~84 MB)".into(),
+                            action_cmd: Some("__install_irish_voice".into()),
+                        });
+                    }
+                    return Ok(CommandOutcome {
+                        status_line: "Speaking Irish female voice test...".into(),
+                        spoken_text: None,
+                        drawer_title: Some("Voice Test & Diagnostics".into()),
+                        drawer_lines: lines,
+                        copy_payload: Some(status),
+                        workflow_suggestion: None,
+                    });
                 }
                 let report = if let Some(ref engine) = self.tts {
                     engine.status_summary(&self.paths)
                 } else {
                     "TTS engine failed to initialize".into()
                 };
-                let lines = report
+                let mut lines: Vec<DrawerLine> = report
                     .lines()
                     .map(|l| DrawerLine {
                         tag: "VOICE".into(),
@@ -464,6 +651,20 @@ impl AssistantCore {
                         action_cmd: None,
                     })
                     .collect();
+                if self.paths.resolve_piper().is_none() {
+                    lines.push(DrawerLine {
+                        tag: "ACT".into(),
+                        text: "Install Offline Irish Female Voice (~84 MB)".into(),
+                        action_cmd: Some("__install_irish_voice".into()),
+                    });
+                }
+                if !matches!(voice::check_microphone_permission(), MicPermissionStatus::Allowed) {
+                    lines.push(DrawerLine {
+                        tag: "ACT".into(),
+                        text: "Enable Microphone (Open Windows Privacy Settings)".into(),
+                        action_cmd: Some("__open_mic_settings".into()),
+                    });
+                }
                 Ok(CommandOutcome {
                     status_line: "Voice pipeline diagnostics".into(),
                     spoken_text: None,
@@ -654,6 +855,7 @@ impl AssistantCore {
                 })
             }
             Intent::SystemAction { action, arg } => match action.as_str() {
+                "game_lock" => Ok(CommandOutcome::simple("__toggle_game_lock")),
                 "kill" => Ok(CommandOutcome::simple(sys_gov::kill_process_by_name(&arg)?)),
                 "priority_high" => Ok(CommandOutcome::simple(sys_gov::set_process_priority_by_name(&arg, true)?)),
                 "delete_file" => Ok(CommandOutcome::simple(sys_gov::safe_delete_file(&self.sandbox, Path::new(&arg))?)),
@@ -669,7 +871,11 @@ impl AssistantCore {
                 "ip" => {
                     let ip = sys_gov::get_local_ipv4();
                     let _ = vision_ocr::write_clipboard_text(&ip);
-                    Ok(CommandOutcome::simple(format!("Local IP: {} (copied)", ip)))
+                    Ok(CommandOutcome::with_drawer(
+                        "Network Info",
+                        format!("Local IP: {} (copied)", ip),
+                        vec![DrawerLine { tag: "IP".into(), text: ip.clone(), action_cmd: Some(format!("__copy:{}", ip)) }],
+                    ))
                 }
                 "clip" => {
                     let pinned = self.memory.list_pinned_clips();
@@ -699,16 +905,44 @@ impl AssistantCore {
                 }
                 "trim_ram" => {
                     sys_gov::trim_working_set();
-                    Ok(CommandOutcome::simple(format!(
-                        "Working-set trimmed -> {:.2} MB",
-                        sys_gov::get_working_set_mb()
-                    )))
+                    let ws = sys_gov::get_working_set_mb();
+                    let msg = format!("Working set trimmed to {:.1} MB.", ws);
+                    Ok(CommandOutcome::with_drawer(
+                        "Memory Governor",
+                        msg.clone(),
+                        vec![DrawerLine {
+                            tag: "RAM".into(),
+                            text: format!("Current F.R.I.D.A.Y. Working Set: {:.2} MB (K32EmptyWorkingSet)", ws),
+                            action_cmd: None,
+                        }],
+                    ))
                 }
-                "health" => Ok(CommandOutcome::simple(sys_gov::get_system_health())),
+                "health" => {
+                    let full = sys_gov::get_system_health();
+                    let lines = full
+                        .split(" | ")
+                        .map(|seg| DrawerLine {
+                            tag: "SYS".into(),
+                            text: seg.to_string(),
+                            action_cmd: None,
+                        })
+                        .collect();
+                    let ws = sys_gov::get_working_set_mb();
+                    Ok(CommandOutcome {
+                        status_line: full,
+                        spoken_text: Some(format!("All systems healthy. Using {:.0} megabytes of RAM.", ws)),
+                        drawer_title: Some("System Health & Battery".into()),
+                        drawer_lines: lines,
+                        copy_payload: None,
+                        workflow_suggestion: None,
+                    })
+                }
                 "reindex" => {
-                    self.launcher.rebuild_index(&[]);
+                    self.artcraft = ArtCraftSuite::discover();
+                    let extras = self.artcraft.launch_entries();
+                    self.launcher.rebuild_index_with_extras(&[], &extras);
                     Ok(CommandOutcome::simple(format!(
-                        "Reindexed {} Windows apps.",
+                        "Reindexed {} Windows and ArtCraft apps.",
                         self.launcher.indexed_count()
                     )))
                 }
@@ -727,7 +961,7 @@ impl AssistantCore {
                     if nums.len() == 4 {
                         gui_auto::drag_and_drop(nums[0], nums[1], nums[2], nums[3])?;
                         Ok(CommandOutcome::simple(format!(
-                            "Dragged ({},{}) -> ({},{})",
+                            "Dragged ({},{}) to ({},{}).",
                             nums[0], nums[1], nums[2], nums[3]
                         )))
                     } else {
@@ -752,8 +986,8 @@ impl AssistantCore {
             Intent::WebBrowserSearch { query } => {
                 let encoded = query.replace(' ', "+");
                 let url = format!("https://www.google.com/search?q={}", encoded);
-                let msg = self.launcher.launch(&url, Some(&self.memory))?;
-                Ok(CommandOutcome::simple(msg))
+                let _ = self.launcher.launch(&url, Some(&self.memory))?;
+                Ok(CommandOutcome::simple(format!("Searching web for {}.", query)))
             }
             Intent::RawPassthrough { text } => {
                 let msg = self.launcher.launch(&text, Some(&self.memory))?;

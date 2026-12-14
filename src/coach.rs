@@ -553,6 +553,11 @@ impl MemoryStore {
                 created_epoch INTEGER NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS ui_prefs (
+                pref_key TEXT PRIMARY KEY,
+                pref_val TEXT NOT NULL
+            );
+
             CREATE VIRTUAL TABLE IF NOT EXISTS macros_fts USING fts5(
                 trigger_phrase,
                 action_json
@@ -988,6 +993,27 @@ impl MemoryStore {
             }
         }
         out
+    }
+
+    pub fn save_orb_position(&self, x: i32, y: i32) {
+        let _ = self.conn.execute(
+            "INSERT INTO ui_prefs (pref_key, pref_val) VALUES ('orb_pos', ?1)
+             ON CONFLICT(pref_key) DO UPDATE SET pref_val = excluded.pref_val",
+            params![format!("{},{}", x, y)],
+        );
+    }
+
+    pub fn load_orb_position(&self) -> Option<(i32, i32)> {
+        let val: String = self
+            .conn
+            .query_row(
+                "SELECT pref_val FROM ui_prefs WHERE pref_key = 'orb_pos'",
+                [],
+                |r| r.get(0),
+            )
+            .ok()?;
+        let (xs, ys) = val.split_once(',')?;
+        Some((xs.parse().ok()?, ys.parse().ok()?))
     }
 }
 

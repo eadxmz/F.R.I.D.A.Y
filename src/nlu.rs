@@ -11,6 +11,8 @@ pub enum Intent {
     PrivateSearch { query: String, searxng_set: Option<String> },
     AnalyzeCode { target: Option<String> },
     VideoEdit { instruction: String },
+    ArtCraft { command: String },
+    MediaControl { action: crate::media_ctrl::MediaAction },
     VoiceControl { action: String },
     SetReminder { minutes: f64, message: String },
     AudioControl { action: String },
@@ -307,14 +309,27 @@ fn parse_single_intent(raw: &str, prev_target: Option<&str>) -> Intent {
         return Intent::SuggestRoutine;
     }
 
-    // Voice & TTS diagnostics
-    if matches!(lower.as_str(), "voice status" | "voice test" | "test voice" | "mic test") {
+    // Voice & TTS setup / diagnostics
+    if matches!(
+        lower.as_str(),
+        "voice status" | "voice test" | "test voice" | "mic test" | "setup voice" | "install voice" | "install irish voice"
+    ) {
         return Intent::VoiceControl { action: lower };
     }
     if let Some(phrase) = strip_ci(&cmd, &lower, &["say ", "speak ", "read aloud "]) {
         return Intent::VoiceControl {
             action: format!("say:{}", phrase.trim()),
         };
+    }
+
+    // ArtCraft Suite integration ("open x in filmcraft", "edit y in photocraft", "pdfcraft info ...", "artcraft")
+    if is_artcraft_intent(&lower) {
+        return Intent::ArtCraft { command: cmd };
+    }
+
+    // Universal Video, Media & Anime Playback Controls (before open/go-to and video edit!)
+    if let Some(act) = crate::media_ctrl::parse_media_command(&cmd) {
+        return Intent::MediaControl { action: act };
     }
 
     // Reminder: "remind me in 25m to check build"
@@ -403,6 +418,11 @@ fn parse_single_intent(raw: &str, prev_target: Option<&str>) -> Intent {
     ) || lower.starts_with("volume ") || lower.starts_with("set volume ") {
         let act = lower.strip_prefix("set ").unwrap_or(&lower).to_string();
         return Intent::AudioControl { action: act };
+    }
+
+    // Game Lock Mode
+    if matches!(lower.as_str(), "game mode" | "gaming mode" | "lock orb" | "unlock orb" | "focus lock") {
+        return Intent::SystemAction { action: "game_lock".into(), arg: String::new() };
     }
 
     // Workspace Modes
@@ -595,6 +615,18 @@ fn strip_ci<'a>(orig: &'a str, lower: &str, prefixes: &[&str]) -> Option<&'a str
         }
     }
     None
+}
+
+fn is_artcraft_intent(lower: &str) -> bool {
+    if lower == "artcraft" || lower == "artcraft status" {
+        return true;
+    }
+    for app in ["filmcraft", "photocraft", "wordcraft", "deckcraft", "gridcraft", "pdfcraft"] {
+        if lower.ends_with(&format!(" in {}", app)) || lower.starts_with(&format!("{} ", app)) {
+            return true;
+        }
+    }
+    false
 }
 
 #[cfg(test)]

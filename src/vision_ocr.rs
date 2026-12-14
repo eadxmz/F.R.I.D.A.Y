@@ -109,6 +109,68 @@ pub fn ocr_bgra_buffer(bgra: &[u8], width: u32, height: u32) -> Result<String> {
     Ok(result.Text()?.to_string())
 }
 
+#[derive(Debug, Clone)]
+pub struct OcrLineRect {
+    pub text: String,
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+pub fn ocr_lines_with_bounds(bgra: &[u8], width: u32, height: u32) -> Result<Vec<OcrLineRect>> {
+    let ibuf =
+        CryptographicBuffer::CreateFromByteArray(bgra).context("Failed to create WinRT IBuffer")?;
+    let bitmap = SoftwareBitmap::CreateCopyWithAlphaFromBuffer(
+        &ibuf,
+        BitmapPixelFormat::Bgra8,
+        width as i32,
+        height as i32,
+        BitmapAlphaMode::Premultiplied,
+    )?;
+
+    let engine = OcrEngine::TryCreateFromUserProfileLanguages()
+        .context("Offline Windows OCR language pack not installed")?;
+    let result = engine.RecognizeAsync(&bitmap)?.get()?;
+    let lines = result.Lines()?;
+    let mut out = Vec::new();
+
+    for i in 0..lines.Size().unwrap_or(0) {
+        if let Ok(line) = lines.GetAt(i) {
+            let line_text = line.Text().map(|t| t.to_string()).unwrap_or_default();
+            if line_text.trim().is_empty() {
+                continue;
+            }
+            let mut min_x = f32::MAX;
+            let mut min_y = f32::MAX;
+            let mut max_x = f32::MIN;
+            let mut max_y = f32::MIN;
+            if let Ok(words) = line.Words() {
+                for j in 0..words.Size().unwrap_or(0) {
+                    if let Ok(w) = words.GetAt(j) {
+                        if let Ok(r) = w.BoundingRect() {
+                            min_x = min_x.min(r.X);
+                            min_y = min_y.min(r.Y);
+                            max_x = max_x.max(r.X + r.Width);
+                            max_y = max_y.max(r.Y + r.Height);
+                        }
+                    }
+                }
+            }
+            if min_x < max_x && min_y < max_y {
+                out.push(OcrLineRect {
+                    text: line_text,
+                    x: min_x,
+                    y: min_y,
+                    width: max_x - min_x,
+                    height: max_y - min_y,
+                });
+            }
+        }
+    }
+    Ok(out)
+}
+
 pub fn read_clipboard_text() -> Result<String> {
     unsafe {
         if OpenClipboard(std::ptr::null_mut()) == 0 {

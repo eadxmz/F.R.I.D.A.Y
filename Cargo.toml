@@ -58,6 +58,7 @@ features = [
     "Foundation_Collections",
     "Foundation_Numerics",
     "Media_Ocr",
+    "Media_Control",
     "Media_SpeechSynthesis",
     "Media_SpeechRecognition",
     "Media_Playback",

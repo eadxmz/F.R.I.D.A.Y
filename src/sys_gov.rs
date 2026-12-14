@@ -522,6 +522,25 @@ pub fn control_audio(action: &str) -> Result<String> {
     }
 }
 
+pub fn adjust_volume_by(delta_percent: f32) -> Result<String> {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let res = (|| -> Result<String> {
+            let enumerator: IMMDeviceEnumerator =
+                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+            let device = enumerator.GetDefaultAudioEndpoint(eRender, eConsole)?;
+            let ep_vol: IAudioEndpointVolume = device.Activate(CLSCTX_ALL, None)?;
+            let cur = ep_vol.GetMasterVolumeLevelScalar()?;
+            let target = (cur + delta_percent / 100.0).clamp(0.0, 1.0);
+            ep_vol.SetMute(false, std::ptr::null())?;
+            ep_vol.SetMasterVolumeLevelScalar(target, std::ptr::null())?;
+            Ok(format!("Volume set to {}%.", (target * 100.0).round() as i32))
+        })();
+        CoUninitialize();
+        res
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct FoundFile {
     pub name: String,
