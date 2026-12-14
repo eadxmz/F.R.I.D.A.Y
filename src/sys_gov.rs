@@ -541,58 +541,6 @@ pub fn adjust_volume_by(delta_percent: f32) -> Result<String> {
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct FoundFile {
-    pub name: String,
-    pub path: String,
-    pub size_kb: u64,
-}
-
-pub fn find_local_files(query: &str, max_results: usize) -> Vec<FoundFile> {
-    let q = query.trim().to_lowercase();
-    if q.is_empty() {
-        return Vec::new();
-    }
-    let mut roots = Vec::new();
-    if let Ok(up) = std::env::var("USERPROFILE") {
-        let base = PathBuf::from(up);
-        for sub in ["Desktop", "Documents", "Downloads", "Videos", "Music", "Projects", "Code"] {
-            let p = base.join(sub);
-            if p.exists() {
-                roots.push(p);
-            }
-        }
-    }
-    let mut out = Vec::new();
-    for root in roots {
-        let walker = WalkDir::new(root)
-            .max_depth(5)
-            .into_iter()
-            .filter_entry(|e| {
-                let name = e.file_name().to_string_lossy().to_lowercase();
-                !matches!(name.as_str(), "target" | "node_modules" | ".git" | ".venv" | "__pycache__")
-            });
-        for entry in walker.flatten() {
-            if !entry.file_type().is_file() {
-                continue;
-            }
-            let fname = entry.file_name().to_string_lossy();
-            if fname.to_lowercase().contains(&q) {
-                let size_kb = entry.metadata().map(|m| m.len() / 1024).unwrap_or(0);
-                out.push(FoundFile {
-                    name: fname.into_owned(),
-                    path: entry.path().to_string_lossy().into_owned(),
-                    size_kb,
-                });
-                if out.len() >= max_results {
-                    return out;
-                }
-            }
-        }
-    }
-    out
-}
-
 pub fn save_quick_note(notes_dir: &Path, sandbox: &SafetySandbox, body: &str) -> Result<String> {
     let stamp = Local::now().format("%Y%m%d_%H%M%S");
     let raw_path = notes_dir.join(format!("note_{}.md", stamp));

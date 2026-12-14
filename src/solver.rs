@@ -21,14 +21,39 @@ pub enum Expr {
 }
 
 pub fn try_solve(raw: &str) -> Option<SolveResult> {
-    let trimmed = raw.trim();
+    let trimmed = raw.trim().trim_end_matches('?').trim();
     if trimmed.is_empty() {
         return None;
     }
     let lower = trimmed.to_lowercase();
 
+    // Strip natural command verbs early so "solve 6+7", "what is ph 0.01 M HCl", etc. work uniformly
+    let body = strip_any_prefix(
+        &lower,
+        trimmed,
+        &[
+            "solve for x in ",
+            "solve for ",
+            "solve equation ",
+            "solve ",
+            "calculate ",
+            "compute ",
+            "evaluate ",
+            "eval ",
+            "simplify ",
+            "find the value of ",
+            "find value of ",
+            "find ",
+            "what is the value of ",
+            "what is ",
+        ],
+    )
+    .map(str::trim)
+    .unwrap_or(trimmed);
+    let body_low = body.to_lowercase();
+
     // 1. Chemistry equation balancer: "balance Fe + O2 -> Fe2O3"
-    if let Some(eq) = strip_any_prefix(&lower, trimmed, &["balance ", "balance equation "]) {
+    if let Some(eq) = strip_any_prefix(&body_low, body, &["balance ", "balance equation "]) {
         if eq.contains("->") || eq.contains('=') {
             if let Ok(res) = balance_chemical_equation(eq) {
                 return Some(res);
@@ -38,8 +63,8 @@ pub fn try_solve(raw: &str) -> Option<SolveResult> {
 
     // 2. Molar mass / stoichiometry: "molar mass H2SO4" / "mass of Ca(OH)2"
     if let Some(formula) = strip_any_prefix(
-        &lower,
-        trimmed,
+        &body_low,
+        body,
         &["molar mass of ", "molar mass ", "molecular weight ", "mw "],
     ) {
         if let Ok(res) = compute_molar_mass(formula.trim()) {
@@ -48,62 +73,68 @@ pub fn try_solve(raw: &str) -> Option<SolveResult> {
     }
 
     // 3. Unit conversion: "convert 100 km/h to m/s" or "100 km/h in m/s"
-    if let Some(res) = try_unit_conversion(trimmed) {
+    if let Some(res) = try_unit_conversion(body) {
         return Some(res);
     }
 
     // 4. Physical constants lookup
-    if lower.starts_with("constant ") || lower.starts_with("constants") || lower.starts_with("physics constant") {
-        return Some(lookup_physical_constant(&lower));
+    if body_low.starts_with("constant ") || body_low.starts_with("constants") || body_low.starts_with("physics constant") {
+        return Some(lookup_physical_constant(&body_low));
     }
 
     // 5. Statistics: "stats 1, 2, 3, 4"
-    if let Some(nums_str) = strip_any_prefix(&lower, trimmed, &["stats ", "statistics ", "mean ", "stddev "]) {
+    if let Some(nums_str) = strip_any_prefix(&body_low, body, &["stats ", "statistics ", "mean ", "stddev "]) {
         if let Ok(res) = compute_statistics(nums_str) {
             return Some(res);
         }
     }
 
     // 6. Matrix / Vector algebra
-    if lower.starts_with("det ") || lower.starts_with("inv ") || lower.starts_with("dot ") || lower.starts_with("cross ") || lower.starts_with("norm ") {
-        if let Ok(res) = solve_linear_algebra(trimmed) {
+    if body_low.starts_with("det ") || body_low.starts_with("inv ") || body_low.starts_with("dot ") || body_low.starts_with("cross ") || body_low.starts_with("norm ") {
+        if let Ok(res) = solve_linear_algebra(body) {
             return Some(res);
         }
     }
 
     // 7. Symbolic Derivative: "diff ...", "d/dx ...", "derivative of ..."
-    if let Some((var, expr_str)) = parse_diff_request(trimmed) {
+    if let Some((var, expr_str)) = parse_diff_request(body) {
         if let Ok(expr) = parse_expr(expr_str) {
             return Some(differentiate_with_steps(&expr, &var));
         }
     }
 
     // 8. Integral: "integrate ... from a to b", "integrate ... dx"
-    if let Some(res) = try_integral_request(trimmed) {
+    if let Some(res) = try_integral_request(body) {
         return Some(res);
     }
 
-    // 9. Equation solver: "solve ...", or any expression containing '=' (not starting with '=')
-    if let Some(eq_str) = strip_any_prefix(&lower, trimmed, &["solve "]) {
-        if let Ok(res) = solve_equation_or_system(eq_str) {
-            return Some(res);
-        }
-    } else if !trimmed.starts_with('=') && trimmed.contains('=') && !trimmed.contains("->") {
-        if let Ok(res) = solve_equation_or_system(trimmed) {
+    // 8b. NEET / JEE Advanced Math (factoring, AP/GP, nCr/nPr, limits, inequalities, complex ops)
+    if let Some(res) = try_solve_advanced_math(body) {
+        return Some(res);
+    }
+
+    // 8c. Chemistry NEET / JEE numericals (pH, buffer, Nernst, Faraday, PV=nRT, delta G)
+    if let Some(res) = try_solve_chemistry_numeric(body) {
+        return Some(res);
+    }
+
+    // 8d. Physics NEET / JEE numerical formula graph solver
+    if let Some(res) = try_solve_physics(body) {
+        return Some(res);
+    }
+
+    // 9. Equation / System solver (when '=' present)
+    if !body.starts_with('=') && body.contains('=') && !body.contains("->") {
+        if let Ok(res) = solve_equation_or_system(body) {
             return Some(res);
         }
     }
 
-    // 10. Simplification / Evaluation ("= expr", "calc expr", "simplify expr", or pure math expression)
-    let expr_candidate = if let Some(rest) = trimmed.strip_prefix('=') {
-        rest.trim()
-    } else if let Some(rest) = strip_any_prefix(&lower, trimmed, &["calc ", "eval ", "simplify ", "calculate "]) {
-        rest.trim()
-    } else if looks_like_math_expression(trimmed) {
-        trimmed
-    } else {
+    // 10. Direct arithmetic evaluation or symbolic simplification (handles "solve 6+7" -> "13")
+    let expr_candidate = body.strip_prefix('=').map(str::trim).unwrap_or(body);
+    if !looks_like_math_expression(expr_candidate) && !trimmed.starts_with('=') && body == trimmed {
         return None;
-    };
+    }
 
     if let Ok(expr) = parse_expr(expr_candidate) {
         let vars = collect_vars(&expr);
@@ -116,8 +147,7 @@ pub fn try_solve(raw: &str) -> Option<SolveResult> {
                         summary: format!("= {}", fmt),
                         answer: fmt.clone(),
                         steps: vec![
-                            format!("Input: {}", expr_candidate),
-                            format!("Parsed: {}", format_expr(&expr)),
+                            format!("Expression: {}", expr_candidate),
                             format!("Simplified: {}", format_expr(&simplified)),
                             format!("Result: {}", fmt),
                         ],
@@ -1650,6 +1680,66 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_solve_6_plus_7_and_arithmetic() {
+        let r = try_solve("solve 6+7").unwrap();
+        assert_eq!(r.answer, "13");
+        let r2 = try_solve("what is (12 * 4) + 5").unwrap();
+        assert_eq!(r2.answer, "53");
+    }
+
+    #[test]
+    fn test_advanced_math_limits_ncr_and_complex() {
+        let comb = try_solve("10C3").unwrap();
+        assert_eq!(comb.answer, "120");
+        let perm = try_solve("5P2").unwrap();
+        assert_eq!(perm.answer, "20");
+
+        let lim = try_solve("limit (x^2 - 4)/(x - 2) as x->2").unwrap();
+        let lv: f64 = lim.answer.parse().unwrap();
+        assert!((lv - 4.0).abs() < 1e-4);
+
+        let ap = try_solve("ap a=2 d=3 n=10").unwrap();
+        assert!(ap.answer.contains("a_n = 29") && ap.answer.contains("S_n = 155"));
+
+        let ineq = try_solve("2x - 3 > 5").unwrap();
+        assert!(ineq.answer.contains("x > 4"));
+    }
+
+    #[test]
+    fn test_physics_neet_jee_numericals() {
+        let kin = try_solve("kinematics u=0 a=5 t=4").unwrap();
+        assert!(kin.answer.contains("v = 20 m/s") && kin.answer.contains("s = 40 m"));
+
+        let bohr = try_solve("bohr Z=1 n=2").unwrap();
+        assert!(bohr.answer.contains("-3.4 eV"));
+
+        let lens = try_solve("lens u=-30 cm f=20 cm").unwrap();
+        assert!(lens.answer.contains("0.6 m"));
+
+        let half = try_solve("half life N0=100 t=30 half=10").unwrap();
+        assert!(half.answer.contains("12.5"));
+    }
+
+    #[test]
+    fn test_chemistry_ph_nernst_and_faraday() {
+        let ph = try_solve("ph 0.01 M HCl").unwrap();
+        assert!(ph.answer.contains("pH = 2"));
+
+        let nernst = try_solve("nernst E0=1.10 n=2 Q=0.01").unwrap();
+        assert!(nernst.answer.contains("1.159"));
+
+        let faraday = try_solve("faraday I=2 A t=965 s eq=31.75").unwrap();
+        assert!(faraday.answer.contains("0.635 g"));
+    }
+
+    #[test]
+    fn test_screen_mcq_solver() {
+        let q_text = "A body starts from rest with u=0 m/s and a=4 m/s^2 for t=5 s. Find velocity.\n(A) 10 m/s (B) 20 m/s (C) 25 m/s (D) 40 m/s";
+        let res = solve_question_block(q_text, None).unwrap();
+        assert!(res.answer.contains("Option B") || res.answer.contains("20"));
+    }
+
+    #[test]
     fn test_quadratic_and_linear_solver() {
         let q = try_solve("solve x^2 - 5x + 6 = 0").unwrap();
         assert!(q.answer.contains('3') && q.answer.contains('2'));
@@ -1681,4 +1771,649 @@ mod tests {
         let u = try_solve("convert 108 km/h to m/s").unwrap();
         assert_eq!(u.answer, "30 m/s");
     }
+}
+
+// ---------------- NEET / JEE Advanced Math, Physics & Chemistry Engine ----------------
+
+fn factorial_u128(n: u64) -> Option<u128> {
+    if n > 34 {
+        return None;
+    }
+    let mut r = 1u128;
+    for i in 2..=n {
+        r = r.checked_mul(i as u128)?;
+    }
+    Some(r)
+}
+
+fn try_solve_advanced_math(raw: &str) -> Option<SolveResult> {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_lowercase();
+
+    // 1. nCr / nPr: "10C3", "5P2", "ncr(10,3)", "npr(5,2)"
+    if let Some((is_comb, a_s, b_s)) = parse_comb_perm(&lower) {
+        if let (Ok(n), Ok(r)) = (a_s.parse::<u64>(), b_s.parse::<u64>()) {
+            if r <= n {
+                if let (Some(fn_), Some(fr_), Some(fnr_)) = (
+                    factorial_u128(n),
+                    factorial_u128(r),
+                    factorial_u128(n - r),
+                ) {
+                    let val = if is_comb { fn_ / (fr_ * fnr_) } else { fn_ / fnr_ };
+                    let kind = if is_comb { "C" } else { "P" };
+                    return Some(SolveResult {
+                        summary: format!("{}{}{} = {}", n, kind, r, val),
+                        answer: val.to_string(),
+                        steps: vec![
+                            if is_comb {
+                                format!("Formula: nCr = n! / (r!(n-r)!) = {}! / ({}! * {}!)", n, r, n - r)
+                            } else {
+                                format!("Formula: nPr = n! / (n-r)! = {}! / {}!", n, n - r)
+                            },
+                            format!("Result = {}", val),
+                        ],
+                    });
+                }
+            }
+        }
+    }
+
+    // 2. AP / GP series: "ap a=2 d=3 n=10" or "gp a=2 r=3 n=5"
+    if lower.starts_with("ap ") || lower.starts_with("arithmetic progression") {
+        let kv = extract_kv_params(&lower);
+        let a = kv.get("a").copied()?;
+        let d = kv.get("d").copied()?;
+        let n = kv.get("n").copied()?;
+        let an = a + (n - 1.0) * d;
+        let sn = (n / 2.0) * (2.0 * a + (n - 1.0) * d);
+        let ans = format!("a_n = {}, S_n = {}", format_num(an), format_num(sn));
+        return Some(SolveResult {
+            summary: ans.clone(),
+            answer: ans,
+            steps: vec![
+                format!("AP: a = {}, d = {}, n = {}", format_num(a), format_num(d), format_num(n)),
+                format!("a_n = a + (n-1)d = {}", format_num(an)),
+                format!("S_n = (n/2)[2a + (n-1)d] = {}", format_num(sn)),
+            ],
+        });
+    }
+    if lower.starts_with("gp ") || lower.starts_with("geometric progression") {
+        let kv = extract_kv_params(&lower);
+        let a = kv.get("a").copied()?;
+        let r = kv.get("r").copied()?;
+        let n = kv.get("n").copied()?;
+        let an = a * r.powf(n - 1.0);
+        let sn = if (r - 1.0).abs() < 1e-12 {
+            a * n
+        } else {
+            a * (r.powf(n) - 1.0) / (r - 1.0)
+        };
+        let ans = format!("a_n = {}, S_n = {}", format_num(an), format_num(sn));
+        return Some(SolveResult {
+            summary: ans.clone(),
+            answer: ans,
+            steps: vec![
+                format!("GP: a = {}, r = {}, n = {}", format_num(a), format_num(r), format_num(n)),
+                format!("a_n = a*r^(n-1) = {}", format_num(an)),
+                format!("S_n = {}", format_num(sn)),
+            ],
+        });
+    }
+
+    // 3. Limits: "limit (x^2 - 4)/(x - 2) as x->2"
+    if let Some(rest) = strip_any_prefix(&lower, trimmed, &["limit ", "lim "]) {
+        if let Some((expr_part, target_part)) = rest.split_once(" as ") {
+            let clean_t = target_part.trim().replace(" ", "");
+            if let Some((var_s, pt_s)) = clean_t.split_once("->") {
+                let var = var_s.trim();
+                let x0 = eval_expr(&parse_expr(pt_s.trim()).ok()?, &BTreeMap::new())?;
+                let expr = parse_expr(expr_part.trim()).ok()?;
+                let mut m_lo = BTreeMap::new();
+                let mut m_hi = BTreeMap::new();
+                let eps = 1e-6;
+                m_lo.insert(var.to_string(), x0 - eps);
+                m_hi.insert(var.to_string(), x0 + eps);
+                let l_val = eval_expr(&expr, &m_lo)?;
+                let r_val = eval_expr(&expr, &m_hi)?;
+                if l_val.is_finite() && r_val.is_finite() && (l_val - r_val).abs() < 1e-2 {
+                    let avg = 0.5 * (l_val + r_val);
+                    let fmt = format_num(avg);
+                    return Some(SolveResult {
+                        summary: format!("lim ({} -> {}) = {}", var, format_num(x0), fmt),
+                        answer: fmt.clone(),
+                        steps: vec![
+                            format!("Expression: {}", format_expr(&expr)),
+                            format!("Left limit ({} - 1e-6) ≈ {}", format_num(x0), format_num(l_val)),
+                            format!("Right limit ({} + 1e-6) ≈ {}", format_num(x0), format_num(r_val)),
+                            format!("Limit = {}", fmt),
+                        ],
+                    });
+                }
+            }
+        }
+    }
+
+    // 4. Linear inequalities: "2x - 3 > 5", "3x + 1 <= 10"
+    for op in ["<=", ">=", "<", ">"] {
+        if let Some((lhs_s, rhs_s)) = trimmed.split_once(op) {
+            if !lhs_s.trim().is_empty() && !rhs_s.trim().is_empty() && !trimmed.contains("->") {
+                if let (Ok(lhs), Ok(rhs)) = (parse_expr(lhs_s.trim()), parse_expr(rhs_s.trim())) {
+                    let diff = simplify(&Expr::Sub(Box::new(lhs), Box::new(rhs)));
+                    let vars = collect_vars(&diff);
+                    if vars.len() == 1 {
+                        let var = vars.into_iter().next().unwrap();
+                        let mut m0 = BTreeMap::new();
+                        m0.insert(var.clone(), 0.0);
+                        let mut m1 = BTreeMap::new();
+                        m1.insert(var.clone(), 1.0);
+                        let c = eval_expr(&diff, &m0)?;
+                        let slope = eval_expr(&diff, &m1)? - c;
+                        if slope.abs() > 1e-10 {
+                            let bound = -c / slope;
+                            let flipped_op = if slope < 0.0 {
+                                match op { ">" => "<", "<" => ">", ">=" => "<=", "<=" => ">=", _ => op }
+                            } else {
+                                op
+                            };
+                            let ans = format!("{} {} {}", var, flipped_op, format_num(bound));
+                            return Some(SolveResult {
+                                summary: ans.clone(),
+                                answer: ans.clone(),
+                                steps: vec![
+                                    format!("Normal form: {}x + {} {} 0", format_num(slope), format_num(c), op),
+                                    format!("Solution: {}", ans),
+                                ],
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    None
+}
+
+fn parse_comb_perm(lower: &str) -> Option<(bool, String, String)> {
+    let clean = lower.trim();
+    if let Some(rest) = clean.strip_prefix("ncr(").and_then(|s| s.strip_suffix(')')) {
+        let (a, b) = rest.split_once(',')?;
+        return Some((true, a.trim().into(), b.trim().into()));
+    }
+    if let Some(rest) = clean.strip_prefix("npr(").and_then(|s| s.strip_suffix(')')) {
+        let (a, b) = rest.split_once(',')?;
+        return Some((false, a.trim().into(), b.trim().into()));
+    }
+    for (sep, is_c) in [('c', true), ('p', false)] {
+        if let Some((a, b)) = clean.split_once(sep) {
+            if !a.is_empty()
+                && !b.is_empty()
+                && a.chars().all(|c| c.is_ascii_digit())
+                && b.chars().all(|c| c.is_ascii_digit())
+            {
+                return Some((is_c, a.into(), b.into()));
+            }
+        }
+    }
+    None
+}
+
+/// Extract `name = number [unit]` pairs and convert basic CGS/common units into SI automatically.
+fn extract_kv_params(lower: &str) -> BTreeMap<String, f64> {
+    let mut map = BTreeMap::new();
+    let normalized = lower
+        .replace(',', " ")
+        .replace(';', " ")
+        .replace(" = ", "=")
+        .replace("= ", "=")
+        .replace(" =", "=");
+    let tokens: Vec<&str> = normalized.split_whitespace().collect();
+
+    for (idx, tok) in tokens.iter().enumerate() {
+        if let Some((k, v_raw)) = tok.split_once('=') {
+            let key = k.trim().to_lowercase();
+            let mut val = match v_raw.trim().trim_end_matches(|c: char| !c.is_ascii_digit() && c != '.' && c != 'e' && c != 'E' && c != '-' && c != '+').parse::<f64>() {
+                Ok(n) => n,
+                Err(_) => continue,
+            };
+            // Check inline unit suffix OR next token unit
+            let inline_unit: String = v_raw
+                .chars()
+                .skip_while(|c| c.is_ascii_digit() || matches!(c, '.' | 'e' | 'E' | '+' | '-'))
+                .collect();
+            let unit = if !inline_unit.is_empty() {
+                inline_unit.to_lowercase()
+            } else {
+                tokens.get(idx + 1).map(|u| u.to_lowercase()).unwrap_or_default()
+            };
+            val = normalize_unit_si(&key, val, &unit);
+            map.insert(key, val);
+        }
+    }
+    map
+}
+
+fn normalize_unit_si(key: &str, val: f64, unit: &str) -> f64 {
+    match unit {
+        "km/h" | "kph" => val / 3.6,
+        "cm" if key != "half" => val * 0.01,
+        "mm" => val * 0.001,
+        "km" => val * 1000.0,
+        "nm" => val * 1e-9,
+        "um" | "µm" => val * 1e-6,
+        "uc" | "µc" => val * 1e-6,
+        "nc" => val * 1e-9,
+        "uf" | "µf" => val * 1e-6,
+        "g" if key == "m" || key == "m1" || key == "m2" => val * 1e-3,
+        "ma" => val * 1e-3,
+        "ev" if key != "phi" => val * 1.602_176_634e-19,
+        "min" | "mins" => val * 60.0,
+        "hr" | "h" => val * 3600.0,
+        _ => val,
+    }
+}
+
+fn try_solve_physics(raw: &str) -> Option<SolveResult> {
+    let lower = raw.to_lowercase();
+    let p = extract_kv_params(&lower);
+    if p.is_empty() && !lower.contains("bohr") {
+        return None;
+    }
+
+    // 1. Bohr Atom Model (Hydrogenic): "bohr Z=1 n=2"
+    if lower.contains("bohr") || (p.contains_key("n") && p.contains_key("z")) {
+        let z = p.get("z").copied().unwrap_or(1.0);
+        let n = p.get("n").copied()?;
+        let e_ev = -13.6 * (z * z) / (n * n);
+        let r_ang = 0.529 * (n * n) / z;
+        let v_ms = 2.18e6 * z / n;
+        let ans = format!("E_n = {} eV, r_n = {} Å", format_num(e_ev), format_num(r_ang));
+        return Some(SolveResult {
+            summary: ans.clone(),
+            answer: ans,
+            steps: vec![
+                format!("Bohr model with Z = {}, n = {}", format_num(z), format_num(n)),
+                format!("Energy: E_n = -13.6 * Z^2 / n^2 = {} eV", format_num(e_ev)),
+                format!("Radius: r_n = 0.529 * n^2 / Z = {} Å", format_num(r_ang)),
+                format!("Velocity: v_n = 2.18e6 * Z / n = {:.3e} m/s", v_ms),
+            ],
+        });
+    }
+
+    // 2. Radioactivity / Half-Life: "half life N0=100 t=30 half=10"
+    if lower.contains("half") || (p.contains_key("n0") && p.contains_key("t")) {
+        let n0 = p.get("n0").copied().unwrap_or(100.0);
+        let t = p.get("t").copied()?;
+        let half = p.get("half").or_else(|| p.get("t_half")).or_else(|| p.get("thalf")).copied()?;
+        let n_rem = n0 * (0.5f64).powf(t / half);
+        let ans = format!("N = {} (decayed = {})", format_num(n_rem), format_num(n0 - n_rem));
+        return Some(SolveResult {
+            summary: ans.clone(),
+            answer: ans,
+            steps: vec![
+                format!("N0 = {}, t = {}, T_1/2 = {}", format_num(n0), format_num(t), format_num(half)),
+                format!("Number of half-lives n = t / T_1/2 = {}", format_num(t / half)),
+                format!("Remaining N = N0 * (1/2)^n = {}", format_num(n_rem)),
+            ],
+        });
+    }
+
+    // 3. Ray Optics Lens / Mirror: "lens u=-30 cm f=20 cm"
+    if (lower.contains("lens") || lower.contains("mirror")) && p.contains_key("u") && p.contains_key("f") {
+        let u = *p.get("u")?;
+        let f = *p.get("f")?;
+        let is_mirror = lower.contains("mirror");
+        let inv_v = if is_mirror { (1.0 / f) - (1.0 / u) } else { (1.0 / f) + (1.0 / u) };
+        if inv_v.abs() < 1e-12 {
+            return Some(SolveResult {
+                summary: "v = infinity (image at infinity)".into(),
+                answer: "infinity".into(),
+                steps: vec!["1/v = 0 => image forms at infinity.".into()],
+            });
+        }
+        let v = 1.0 / inv_v;
+        let mag = if is_mirror { -v / u } else { v / u };
+        let ans = format!("v = {} m, m = {}", format_num(v), format_num(mag));
+        return Some(SolveResult {
+            summary: ans.clone(),
+            answer: ans,
+            steps: vec![
+                format!("{} formula: 1/f = 1/v {} 1/u", if is_mirror { "Mirror" } else { "Lens" }, if is_mirror { "+" } else { "-" }),
+                format!("u = {} m, f = {} m => 1/v = {}", format_num(u), format_num(f), format_num(inv_v)),
+                format!("Image distance v = {} m, Magnification m = {}", format_num(v), format_num(mag)),
+            ],
+        });
+    }
+
+    // 4. Kinematics: u, a, t -> v, s
+    if p.contains_key("u") && p.contains_key("a") && p.contains_key("t") {
+        let u = *p.get("u")?;
+        let a = *p.get("a")?;
+        let t = *p.get("t")?;
+        let v = u + a * t;
+        let s = u * t + 0.5 * a * t * t;
+        let ans = format!("v = {} m/s, s = {} m", format_num(v), format_num(s));
+        return Some(SolveResult {
+            summary: ans.clone(),
+            answer: ans,
+            steps: vec![
+                format!("Given (SI): u = {} m/s, a = {} m/s^2, t = {} s", format_num(u), format_num(a), format_num(t)),
+                format!("v = u + a*t = {} m/s", format_num(v)),
+                format!("s = u*t + (1/2)*a*t^2 = {} m", format_num(s)),
+            ],
+        });
+    }
+
+    // 5. Projectile motion: u, theta (deg)
+    if (lower.contains("projectile") || lower.contains("range")) && p.contains_key("u") && p.contains_key("theta") {
+        let u = *p.get("u")?;
+        let theta_deg = *p.get("theta")?;
+        let rad = theta_deg.to_radians();
+        let g = p.get("g").copied().unwrap_or(9.8);
+        let t_flight = 2.0 * u * rad.sin() / g;
+        let h_max = (u * rad.sin()).powi(2) / (2.0 * g);
+        let range = u * u * (2.0 * rad).sin() / g;
+        let ans = format!("R = {} m, H = {} m, T = {} s", format_num(range), format_num(h_max), format_num(t_flight));
+        return Some(SolveResult {
+            summary: ans.clone(),
+            answer: ans,
+            steps: vec![
+                format!("Projectile: u = {} m/s, theta = {} deg, g = {} m/s^2", format_num(u), format_num(theta_deg), format_num(g)),
+                format!("Time of flight T = 2u*sin(theta)/g = {} s", format_num(t_flight)),
+                format!("Max height H = u^2*sin^2(theta)/(2g) = {} m", format_num(h_max)),
+                format!("Range R = u^2*sin(2*theta)/g = {} m", format_num(range)),
+            ],
+        });
+    }
+
+    // 6. Electrostatics Coulomb: q1, q2, r
+    if p.contains_key("q1") && p.contains_key("q2") && p.contains_key("r") {
+        let q1 = *p.get("q1")?;
+        let q2 = *p.get("q2")?;
+        let r = *p.get("r")?;
+        let k = 8.987_55e9;
+        let f = k * q1.abs() * q2.abs() / (r * r);
+        let u_e = k * q1 * q2 / r;
+        let ans = format!("F = {:.4e} N, U = {:.4e} J", f, u_e);
+        return Some(SolveResult {
+            summary: ans.clone(),
+            answer: ans,
+            steps: vec![
+                format!("Coulomb's Law: F = k*|q1*q2|/r^2 (k = 8.988e9 N·m^2/C^2)"),
+                format!("Force F = {:.4e} N, Potential Energy U = {:.4e} J", f, u_e),
+            ],
+        });
+    }
+
+    // 7. Kinetic Energy / Force / Carnot / Ohm's law
+    if p.contains_key("t1") && p.contains_key("t2") {
+        let t1 = *p.get("t1")?;
+        let t2 = *p.get("t2")?;
+        if t1 > 0.0 {
+            let eta = (1.0 - t2 / t1) * 100.0;
+            let ans = format!("Efficiency = {}%", format_num(eta));
+            return Some(SolveResult {
+                summary: ans.clone(),
+                answer: ans,
+                steps: vec![
+                    format!("Carnot efficiency eta = (1 - T_sink/T_source) * 100"),
+                    format!("T1 = {} K, T2 = {} K => eta = {}%", format_num(t1), format_num(t2), format_num(eta)),
+                ],
+            });
+        }
+    }
+    if p.contains_key("m") && p.contains_key("v") {
+        let m = *p.get("m")?;
+        let v = *p.get("v")?;
+        let ke = 0.5 * m * v * v;
+        let mom = m * v;
+        let ans = format!("KE = {} J, p = {} kg·m/s", format_num(ke), format_num(mom));
+        return Some(SolveResult {
+            summary: ans.clone(),
+            answer: ans,
+            steps: vec![
+                format!("m = {} kg, v = {} m/s", format_num(m), format_num(v)),
+                format!("KE = (1/2) m v^2 = {} J, Momentum p = m v = {} kg·m/s", format_num(ke), format_num(mom)),
+            ],
+        });
+    }
+    if p.contains_key("i") && p.contains_key("r") {
+        let i_cur = *p.get("i")?;
+        let res = *p.get("r")?;
+        let v = i_cur * res;
+        let pow = i_cur * i_cur * res;
+        let ans = format!("V = {} V, P = {} W", format_num(v), format_num(pow));
+        return Some(SolveResult {
+            summary: ans.clone(),
+            answer: ans,
+            steps: vec![
+                format!("Ohm's Law: V = I * R = {} * {} = {} V", format_num(i_cur), format_num(res), format_num(v)),
+                format!("Power dissipated: P = I^2 * R = {} W", format_num(pow)),
+            ],
+        });
+    }
+
+    None
+}
+
+fn try_solve_chemistry_numeric(raw: &str) -> Option<SolveResult> {
+    let lower = raw.to_lowercase();
+    let p = extract_kv_params(&lower);
+
+    // 1. Nernst equation: "nernst E0=1.10 n=2 Q=0.01"
+    if lower.starts_with("nernst") && p.contains_key("e0") && p.contains_key("n") && p.contains_key("q") {
+        let e0 = *p.get("e0")?;
+        let n = *p.get("n")?;
+        let q = *p.get("q")?;
+        if n > 0.0 && q > 0.0 {
+            let e_cell = e0 - (0.0591 / n) * q.log10();
+            let ans = format!("E_cell = {:.4} V", e_cell);
+            return Some(SolveResult {
+                summary: ans.clone(),
+                answer: ans,
+                steps: vec![
+                    format!("Nernst equation at 298 K: E_cell = E0 - (0.0591/n) * log10(Q)"),
+                    format!("E_cell = {} - (0.0591/{}) * log10({}) = {:.4} V", format_num(e0), format_num(n), format_num(q), e_cell),
+                ],
+            });
+        }
+    }
+
+    // 2. Faraday electrolysis: "faraday I=2 A t=965 s eq=31.75"
+    if lower.starts_with("faraday") && p.contains_key("i") && p.contains_key("t") {
+        let i_cur = *p.get("i")?;
+        let t_sec = *p.get("t")?;
+        let eq_wt = p.get("eq").or_else(|| p.get("e")).copied().unwrap_or(1.0);
+        let mass = (eq_wt * i_cur * t_sec) / 96_500.0;
+        let ans = format!("m = {} g", format_num(mass));
+        return Some(SolveResult {
+            summary: ans.clone(),
+            answer: ans,
+            steps: vec![
+                format!("Faraday 1st Law: W = (E * I * t) / 96500"),
+                format!("W = ({} * {} * {}) / 96500 = {} g", format_num(eq_wt), format_num(i_cur), format_num(t_sec), format_num(mass)),
+            ],
+        });
+    }
+
+    // 3. pH / Buffer Henderson-Hasselbalch
+    if lower.starts_with("buffer") && p.contains_key("pka") && p.contains_key("salt") && p.contains_key("acid") {
+        let pka = *p.get("pka")?;
+        let salt = *p.get("salt")?;
+        let acid = *p.get("acid")?;
+        if salt > 0.0 && acid > 0.0 {
+            let ph = pka + (salt / acid).log10();
+            let ans = format!("pH = {}", format_num(ph));
+            return Some(SolveResult {
+                summary: ans.clone(),
+                answer: ans,
+                steps: vec![
+                    "Henderson-Hasselbalch: pH = pKa + log10([Salt]/[Acid])".into(),
+                    format!("pH = {} + log10({}/{}) = {}", format_num(pka), format_num(salt), format_num(acid), format_num(ph)),
+                ],
+            });
+        }
+    }
+
+    if lower.starts_with("ph ") || lower.starts_with("poh ") {
+        if let (Some(ka), Some(c)) = (p.get("ka").copied(), p.get("c").copied()) {
+            let h = (ka * c).sqrt();
+            let ph = -h.log10();
+            let ans = format!("pH = {} ([H+] = {:.3e} M)", format_num(ph), h);
+            return Some(SolveResult {
+                summary: ans.clone(),
+                answer: ans,
+                steps: vec![
+                    "Weak acid approximation: [H+] = sqrt(Ka * C)".into(),
+                    format!("pH = -log10({:.3e}) = {}", h, format_num(ph)),
+                ],
+            });
+        }
+        // Parse concentration like "ph 0.01 M HCl"
+        let conc = lower
+            .split_whitespace()
+            .find_map(|w| w.trim_end_matches('m').parse::<f64>().ok())?;
+        if conc > 0.0 {
+            let is_base = lower.contains("naoh") || lower.contains("koh") || lower.contains("ba(oh)2") || lower.starts_with("poh ");
+            let mult = if lower.contains("h2so4") || lower.contains("ba(oh)2") || lower.contains("ca(oh)2") { 2.0 } else { 1.0 };
+            let eff = conc * mult;
+            let val = -eff.log10();
+            let (ph, poh) = if lower.starts_with("poh ") {
+                (14.0 - val, val)
+            } else if is_base {
+                (14.0 - val, val)
+            } else {
+                (val, 14.0 - val)
+            };
+            let ans = format!("pH = {}, pOH = {}", format_num(ph), format_num(poh));
+            return Some(SolveResult {
+                summary: ans.clone(),
+                answer: ans,
+                steps: vec![
+                    format!("Effective ion concentration = {} M (normality factor {})", format_num(eff), mult),
+                    format!("pH = {}, pOH = {} (at 298 K)", format_num(ph), format_num(poh)),
+                ],
+            });
+        }
+    }
+
+    None
+}
+
+/// Solves multi-line on-screen STEM questions & MCQs using local Math/Physics/Chem + Vault BM25.
+/// Matches numeric or concept answer against parsed `(A)-(D)` options cleanly.
+pub fn solve_question_block(
+    screen_text: &str,
+    vault: Option<&crate::coach::ZstdKnowledgeVault>,
+) -> Option<SolveResult> {
+    let cleaned = crate::vision_ocr::normalize_ocr_math_symbols(screen_text);
+    // Split stem from options like (A)...(B)...(C)...(D)...
+    let options = extract_mcq_options(&cleaned);
+
+    // Try direct lines / extracted equation / physics/chem numericals across the question text
+    if let Some(mut res) = try_solve_physics(&cleaned)
+        .or_else(|| try_solve_chemistry_numeric(&cleaned))
+        .or_else(|| try_solve(&cleaned))
+    {
+        if !options.is_empty() {
+            if let Some((opt_label, opt_text)) = match_best_mcq_option(&res.answer, &options) {
+                res.steps.push(format!("Matched MCQ: Option {} — {}", opt_label, opt_text));
+                res.answer = format!("Option {}: {} ({})", opt_label, opt_text, res.answer);
+                res.summary = res.answer.clone();
+            }
+        }
+        return Some(res);
+    }
+
+    for line in cleaned.lines() {
+        let l = line.trim();
+        if l.len() >= 3 && (l.contains('=') || looks_like_math_expression(l)) {
+            if let Some(mut res) = try_solve(l) {
+                if !options.is_empty() {
+                    if let Some((opt_label, opt_text)) = match_best_mcq_option(&res.answer, &options) {
+                        res.steps.push(format!("Matched MCQ: Option {} — {}", opt_label, opt_text));
+                        res.answer = format!("Option {}: {} ({})", opt_label, opt_text, res.answer);
+                        res.summary = res.answer.clone();
+                    }
+                }
+                return Some(res);
+            }
+        }
+    }
+
+    if let Some(v) = vault {
+        let cards = v.lookup(&cleaned);
+        if let Some(best) = cards.first() {
+            let mut steps = vec![
+                format!("[{}] {}", best.subject, best.topic),
+                format!("Concept: {}", best.answer),
+            ];
+            let mut ans = best.answer.clone();
+            if let Some((opt_label, opt_text)) = match_best_mcq_option(&best.answer, &options) {
+                steps.push(format!("Likely MCQ Answer: Option {} — {}", opt_label, opt_text));
+                ans = format!("Option {} ({}) — {}", opt_label, opt_text, best.topic);
+            }
+            return Some(SolveResult {
+                summary: best.topic.clone(),
+                answer: ans,
+                steps,
+            });
+        }
+    }
+
+    None
+}
+
+fn extract_mcq_options(text: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for marker in ["(A)", "(B)", "(C)", "(D)", "A)", "B)", "C)", "D)"] {
+        let label = marker.trim_matches(&['(', ')'][..]).to_string();
+        if let Some(idx) = text.find(marker) {
+            let after = &text[idx + marker.len()..];
+            let end = ["(A)", "(B)", "(C)", "(D)", "\n"]
+                .iter()
+                .filter_map(|next| after.find(next))
+                .min()
+                .unwrap_or(after.len())
+                .min(80);
+            let opt_txt = after[..end].trim().to_string();
+            if !opt_txt.is_empty() && !out.iter().any(|(l, _)| l == &label) {
+                out.push((label, opt_txt));
+            }
+        }
+    }
+    out
+}
+
+fn match_best_mcq_option(answer: &str, options: &[(String, String)]) -> Option<(String, String)> {
+    let ans_nums: Vec<String> = answer
+        .split(|c: char| !c.is_ascii_digit() && c != '.' && c != '-')
+        .filter(|s| !s.is_empty() && *s != "-")
+        .map(String::from)
+        .collect();
+    let ans_low = answer.to_lowercase();
+
+    for (label, txt) in options {
+        let tl = txt.to_lowercase();
+        if ans_nums.iter().any(|n| n.len() >= 1 && tl.split_whitespace().any(|w| w.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '.') == n)) {
+            return Some((label.clone(), txt.clone()));
+        }
+        if tl.len() >= 4 && ans_low.contains(&tl) {
+            return Some((label.clone(), txt.clone()));
+        }
+    }
+    None
+}
+
+pub fn extract_question_search_query(screen_text: &str) -> String {
+    screen_text
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.len() >= 6 && !l.starts_with("http"))
+        .take(3)
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(220)
+        .collect()
 }

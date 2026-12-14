@@ -5,16 +5,21 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use crate::artcraft::ArtCraftSuite;
+use crate::chat::{ChatContext, ChatEngine};
 use crate::coach::{MemoryStore, PomodoroEngine, WorkflowSuggestion, ZstdKnowledgeVault};
 use crate::code_assist;
+use crate::fast_search::FastFileIndex;
 use crate::gui_auto;
 use crate::hud::HudState;
+use crate::image_intel;
 use crate::launcher::UniversalLauncher;
 use crate::media_ctrl;
+use crate::namaz;
 use crate::nlu::{parse_intent_plan, Intent};
 use crate::paths::AppPaths;
 use crate::private_search;
 use crate::solver;
+use crate::study_guard::StudyModeEngine;
 use crate::sys_gov::{self, SafetySandbox};
 use crate::video_editor;
 use crate::vision_ocr;
@@ -67,9 +72,12 @@ pub struct AssistantCore {
     pub paths: AppPaths,
     pub launcher: UniversalLauncher,
     pub artcraft: ArtCraftSuite,
+    pub fast_index: Arc<FastFileIndex>,
     pub vault: ZstdKnowledgeVault,
     pub memory: MemoryStore,
     pub pomodoro: PomodoroEngine,
+    pub study: StudyModeEngine,
+    pub chat: ChatEngine,
     pub sandbox: SafetySandbox,
     pub tts: Option<Arc<LocalTtsEngine>>,
     pub searxng_url: Option<String>,
@@ -78,6 +86,7 @@ pub struct AssistantCore {
     pub pending_video_plan: Option<video_editor::EditPlan>,
     pub clipboard_recent: Option<String>,
     pub hud_state: Arc<HudState>,
+    pub hud_hwnd_raw: isize,
 }
 
 impl AssistantCore {
@@ -170,6 +179,44 @@ impl AssistantCore {
                 }
             });
         }
+        if cmd == "__stop_tts" {
+            if let Some(ref engine) = self.tts {
+                engine.stop();
+            }
+            return Ok(CommandOutcome::simple("Stopped voice playback."));
+        }
+        if cmd == "__speak_drawer" {
+            let txt = self
+                .hud_state
+                .inner
+                .lock()
+                .ok()
+                .and_then(|g| {
+                    g.copy_payload.clone().or_else(|| {
+                        (!g.drawer_lines.is_empty()).then(|| {
+                            g.drawer_lines
+                                .iter()
+                                .map(|l| l.text.as_str())
+                                .collect::<Vec<_>>()
+                                .join(". ")
+                        })
+                    })
+                })
+                .unwrap_or_default();
+            if !txt.trim().is_empty() {
+                if let Some(ref engine) = self.tts {
+                    engine.speak(&txt)?;
+                }
+            }
+            return Ok(CommandOutcome {
+                status_line: "Reading output aloud...".into(),
+                spoken_text: None,
+                drawer_title: None,
+                drawer_lines: Vec::new(),
+                copy_payload: None,
+                workflow_suggestion: None,
+            });
+        }
         if cmd == "__install_irish_voice" {
             let msg = voice::install_irish_voice_sync(&self.paths)?;
             return Ok(CommandOutcome::with_drawer(
@@ -231,6 +278,11 @@ impl AssistantCore {
         if last_outcome.workflow_suggestion.is_none() {
             last_outcome.workflow_suggestion = self.memory.discover_workflow_suggestion();
         }
+        self.hud_state.set_live_badges(
+            self.study.badge_text(),
+            self.study.namaz_countdown_text(),
+            None,
+        );
 
         Ok(last_outcome)
     }
@@ -345,19 +397,30 @@ impl AssistantCore {
                 })
             }
             Intent::ArtCraft { command } => {
-                let (summary, lines_raw) = self.artcraft.inspect_or_convert(&command)?;
+                let (summary, lines_raw) =
+                    self.artcraft
+                        .handle_command(&command, &self.fast_index, &self.paths)?;
                 let lines = lines_raw
                     .into_iter()
-                    .map(|t| DrawerLine {
-                        tag: "CRAFT".into(),
-                        text: t,
-                        action_cmd: None,
+                    .map(|t| {
+                        let tag = if t.starts_with("Try:") {
+                            "TIP"
+                        } else if t.starts_with("Path:") || t.starts_with("Project:") || t.starts_with("Opened:") {
+                            "PATH"
+                        } else {
+                            "CRAFT"
+                        };
+                        DrawerLine {
+                            tag: tag.into(),
+                            text: t,
+                            action_cmd: None,
+                        }
                     })
                     .collect();
                 Ok(CommandOutcome {
                     status_line: summary.clone(),
                     spoken_text: Some(summary),
-                    drawer_title: Some("ArtCraft Suite".into()),
+                    drawer_title: Some("ArtCraft Suite Orchestration".into()),
                     drawer_lines: lines,
                     copy_payload: None,
                     workflow_suggestion: None,
@@ -378,9 +441,171 @@ impl AssistantCore {
                     workflow_suggestion: None,
                 })
             }
+            Intent::SolveScreen => {
+                let rep = vision_ocr::read_screen_multilayer(
+                    self.hud_hwnd_raw,
+                    Some(&self.hud_state),
+                    false,
+                )?;
+                if rep.combined_text.trim().is_empty() {
+                    anyhow::bail!("No readable question or text found on screen");
+                }
+                if let Some(res) = solver::solve_question_block(&rep.combined_text, Some(&self.vault))
+                {
+                    let _ = vision_ocr::write_clipboard_text(&res.answer);
+                    let mut lines = vec![DrawerLine {
+                        tag: "READ".into(),
+                        text: format!(
+                            "[{}] {}",
+                            rep.window_title,
+                            rep.combined_text
+                                .lines()
+                                .take(2)
+                                .collect::<Vec<_>>()
+                                .join(" ")
+                        ),
+                        action_cmd: None,
+                    }];
+                    for s in &res.steps {
+                        lines.push(DrawerLine {
+                            tag: "STEP".into(),
+                            text: s.clone(),
+                            action_cmd: None,
+                        });
+                    }
+                    let full_spoken = format!("{}. {}", res.answer, res.steps.join(". "));
+                    return Ok(CommandOutcome {
+                        status_line: format!("{} (copied)", res.summary),
+                        spoken_text: Some(full_spoken),
+                        drawer_title: Some("Screen Question Solver (Pure Local)".into()),
+                        drawer_lines: lines,
+                        copy_payload: Some(res.answer),
+                        workflow_suggestion: None,
+                    });
+                }
+
+                // Fallback cleanly to Zero-History Private Research for conceptual screen questions
+                let query = solver::extract_question_search_query(&rep.combined_text);
+                let search = private_search::search_ephemeral(&query, self.searxng_url.as_deref())?;
+                let mut lines: Vec<DrawerLine> = search
+                    .key_points
+                    .iter()
+                    .map(|p| DrawerLine {
+                        tag: "SOL".into(),
+                        text: p.clone(),
+                        action_cmd: None,
+                    })
+                    .collect();
+                for hit in &search.hits {
+                    lines.push(DrawerLine {
+                        tag: "LINK".into(),
+                        text: format!("{} — {}", hit.title, hit.url),
+                        action_cmd: Some(hit.url.clone()),
+                    });
+                }
+                Ok(CommandOutcome {
+                    status_line: search.summary.chars().take(110).collect(),
+                    spoken_text: Some(search.summary.clone()),
+                    drawer_title: Some("Screen Solver -> Private Research".into()),
+                    drawer_lines: lines,
+                    copy_payload: Some(search.summary.clone()),
+                    workflow_suggestion: None,
+                })
+            }
+            Intent::AnalyzeImage { target, reverse_web } => {
+                let rep = if let Some(ref raw_p) = target {
+                    let direct = Path::new(raw_p);
+                    let resolved = if direct.exists() {
+                        direct.to_path_buf()
+                    } else if let Ok((hits, _)) = self.fast_index.search_natural(raw_p, 1) {
+                        hits.first()
+                            .map(|h| h.full_path.clone())
+                            .unwrap_or_else(|| direct.to_path_buf())
+                    } else {
+                        direct.to_path_buf()
+                    };
+                    image_intel::analyze_image_file(&resolved, reverse_web)?
+                } else {
+                    image_intel::analyze_clipboard_or_screen(
+                        reverse_web && target.is_none(),
+                        self.hud_hwnd_raw,
+                        Some(&self.hud_state),
+                    )?
+                };
+                let mut lines = vec![
+                    DrawerLine {
+                        tag: "IMG".into(),
+                        text: format!(
+                            "{}: {}x{} ({}) | dHash: {} | Luma: {:.0} | Sharpness: {:.1}",
+                            rep.source_label,
+                            rep.width,
+                            rep.height,
+                            rep.aspect_ratio,
+                            rep.dhash_hex,
+                            rep.mean_luma,
+                            rep.sharpness_score
+                        ),
+                        action_cmd: Some(format!("__copy:{}", rep.dhash_hex)),
+                    },
+                    DrawerLine {
+                        tag: "COL".into(),
+                        text: rep
+                            .palette
+                            .iter()
+                            .map(|c| format!("{} {} ({:.0}%)", c.hex, c.label, c.coverage_pct))
+                            .collect::<Vec<_>>()
+                            .join(" | "),
+                        action_cmd: None,
+                    },
+                ];
+                if !rep.exif_hints.is_empty() {
+                    lines.push(DrawerLine {
+                        tag: "EXIF".into(),
+                        text: rep.exif_hints.join(" | "),
+                        action_cmd: None,
+                    });
+                }
+                if !rep.ocr_text.is_empty() {
+                    lines.push(DrawerLine {
+                        tag: "OCR".into(),
+                        text: rep.ocr_text.chars().take(240).collect(),
+                        action_cmd: Some(format!("__copy:{}", rep.ocr_text)),
+                    });
+                }
+                if let Some(ref web_sum) = rep.web_context_summary {
+                    lines.push(DrawerLine {
+                        tag: "WEB".into(),
+                        text: web_sum.clone(),
+                        action_cmd: None,
+                    });
+                }
+                for (lbl, link) in &rep.reverse_lookup_links {
+                    lines.push(DrawerLine {
+                        tag: "LINK".into(),
+                        text: format!("{} — {}", lbl, link),
+                        action_cmd: Some(link.clone()),
+                    });
+                }
+                let summary = format!(
+                    "Analyzed {} ({}x{}, {} dominant colors).",
+                    rep.source_label,
+                    rep.width,
+                    rep.height,
+                    rep.palette.len()
+                );
+                Ok(CommandOutcome {
+                    status_line: summary.clone(),
+                    spoken_text: Some(summary),
+                    drawer_title: Some("Local Image Intelligence & Web Lookup".into()),
+                    drawer_lines: lines,
+                    copy_payload: Some(format!("dHash: {}", rep.dhash_hex)),
+                    workflow_suggestion: None,
+                })
+            }
             Intent::SolveStem { query } => {
                 if let Some(res) = solver::try_solve(&query) {
                     let _ = vision_ocr::write_clipboard_text(&res.answer);
+                    let steps_spoken = res.steps.join(". ");
                     let lines = res
                         .steps
                         .into_iter()
@@ -392,7 +617,7 @@ impl AssistantCore {
                         .collect();
                     return Ok(CommandOutcome {
                         status_line: format!("{} (copied)", res.summary),
-                        spoken_text: Some(res.summary),
+                        spoken_text: Some(format!("{}. {}", res.summary, steps_spoken)),
                         drawer_title: Some("Symbolic STEM Solver".into()),
                         drawer_lines: lines,
                         copy_payload: Some(res.answer),
@@ -432,14 +657,14 @@ impl AssistantCore {
                     text: report.source_note.clone(),
                     action_cmd: None,
                 });
-                let summary_short: String = report.summary.chars().take(130).collect();
-                let copy_txt = report.summary.clone();
+                let status_preview: String = report.summary.chars().take(115).collect();
+                let full_answer = report.summary.clone();
                 Ok(CommandOutcome {
-                    status_line: summary_short.clone(),
-                    spoken_text: Some(summary_short),
+                    status_line: status_preview,
+                    spoken_text: Some(full_answer.clone()),
                     drawer_title: Some("Private Research (Zero History)".into()),
                     drawer_lines: lines,
-                    copy_payload: Some(copy_txt),
+                    copy_payload: Some(full_answer),
                     workflow_suggestion: None,
                 })
             }
@@ -577,6 +802,37 @@ impl AssistantCore {
                 })
             }
             Intent::VoiceControl { action } => {
+                if action == "stop speaking" || action == "stop talking" {
+                    if let Some(ref engine) = self.tts {
+                        engine.stop();
+                    }
+                    return Ok(CommandOutcome {
+                        status_line: "Voice playback stopped.".into(),
+                        spoken_text: None,
+                        drawer_title: None,
+                        drawer_lines: Vec::new(),
+                        copy_payload: None,
+                        workflow_suggestion: None,
+                    });
+                }
+                if action == "pause talking" {
+                    if let Some(ref engine) = self.tts {
+                        engine.pause();
+                    }
+                    return Ok(CommandOutcome::simple("Paused voice playback."));
+                }
+                if action == "resume talking" {
+                    if let Some(ref engine) = self.tts {
+                        engine.resume();
+                    }
+                    return Ok(CommandOutcome::simple("Resumed voice playback."));
+                }
+                if action == "next sentence" {
+                    if let Some(ref engine) = self.tts {
+                        engine.next_sentence();
+                    }
+                    return Ok(CommandOutcome::simple("Skipped to next sentence."));
+                }
                 if let Some(phrase) = action.strip_prefix("say:") {
                     if let Some(ref engine) = self.tts {
                         engine.speak(phrase)?;
@@ -709,25 +965,230 @@ impl AssistantCore {
                     })
                 }
             }
+            Intent::StudyControl { action, arg } => {
+                match action.as_str() {
+                    "enable" => {
+                        let _ = self.launcher.activate_workspace("study", Some(&self.memory));
+                        let lines_raw = self.study.enable(&self.memory);
+                        let lines = lines_raw
+                            .into_iter()
+                            .map(|l| DrawerLine { tag: "STUDY".into(), text: l, action_cmd: None })
+                            .collect();
+                        let msg = "Autonomous NEET Study Mode activated. Focus Guard, hydration timer, and Jafari Namaz auto-pause are online.";
+                        return Ok(CommandOutcome {
+                            status_line: "NEET Study Mode ACTIVE".into(),
+                            spoken_text: Some(msg.into()),
+                            drawer_title: Some("Autonomous NEET Study Mode".into()),
+                            drawer_lines: lines,
+                            copy_payload: None,
+                            workflow_suggestion: None,
+                        });
+                    }
+                    "disable" => {
+                        self.study.disable(&self.memory);
+                        return Ok(CommandOutcome::simple("Study Mode turned off."));
+                    }
+                    "toggle" => {
+                        if self.study.active {
+                            self.study.disable(&self.memory);
+                            return Ok(CommandOutcome::simple("Study Mode turned off."));
+                        }
+                        let _ = self.launcher.activate_workspace("study", Some(&self.memory));
+                        let lines_raw = self.study.enable(&self.memory);
+                        let lines = lines_raw
+                            .into_iter()
+                            .map(|l| DrawerLine { tag: "STUDY".into(), text: l, action_cmd: None })
+                            .collect();
+                        return Ok(CommandOutcome {
+                            status_line: "NEET Study Mode ACTIVE".into(),
+                            spoken_text: Some("Autonomous NEET Study Mode activated.".into()),
+                            drawer_title: Some("Autonomous NEET Study Mode".into()),
+                            drawer_lines: lines,
+                            copy_payload: None,
+                            workflow_suggestion: None,
+                        });
+                    }
+                    "im_back" => {
+                        let (msg, _restored) = self.study.resume_from_break_or_namaz(&self.memory);
+                        return Ok(CommandOutcome {
+                            status_line: msg.clone(),
+                            spoken_text: Some(msg),
+                            drawer_title: None,
+                            drawer_lines: Vec::new(),
+                            copy_payload: None,
+                            workflow_suggestion: None,
+                        });
+                    }
+                    "set_schedule" => {
+                        let (start_m, end_m) = parse_schedule_window(&arg)
+                            .ok_or_else(|| anyhow::anyhow!("Use format like 'set study schedule 8am to 6am' or '8:00 AM - 10:00 PM'"))?;
+                        let msg = self.study.set_schedule(start_m, end_m, &self.memory);
+                        return Ok(CommandOutcome::with_drawer(
+                            "Study Schedule Updated",
+                            msg.clone(),
+                            vec![DrawerLine { tag: "SCHED".into(), text: msg, action_cmd: None }],
+                        ));
+                    }
+                    "namaz_times" => {
+                        let (pt, _) = namaz::today_jafari_times(&self.study.location);
+                        let lines_raw = pt.format_summary_lines();
+                        let lines = lines_raw
+                            .into_iter()
+                            .map(|l| DrawerLine { tag: "NAMAZ".into(), text: l, action_cmd: None })
+                            .collect();
+                        let summary = format!(
+                            "Jafari times ({}): Fajr {}, Dhuhr {}, Maghrib {}, Isha {}.",
+                            pt.city,
+                            namaz::fmt_min_12h(pt.fajr_min),
+                            namaz::fmt_min_12h(pt.dhuhr_min),
+                            namaz::fmt_min_12h(pt.maghrib_min),
+                            namaz::fmt_min_12h(pt.isha_min)
+                        );
+                        return Ok(CommandOutcome {
+                            status_line: summary.clone(),
+                            spoken_text: Some(summary),
+                            drawer_title: Some("Shia Ithna Ashari (Jafari) Prayer Times".into()),
+                            drawer_lines: lines,
+                            copy_payload: None,
+                            workflow_suggestion: None,
+                        });
+                    }
+                    "set_location" => {
+                        let nums: Vec<f64> = arg
+                            .split_whitespace()
+                            .filter_map(|w| w.parse::<f64>().ok())
+                            .collect();
+                        let loc = if nums.len() >= 3 {
+                            namaz::LocationConfig {
+                                city: "Custom Coords".into(),
+                                lat: nums[0],
+                                lon: nums[1],
+                                tz_offset_hours: nums[2],
+                            }
+                        } else if let Some(city_cfg) = namaz::lookup_offline_city(&arg) {
+                            city_cfg
+                        } else {
+                            anyhow::bail!("Unknown offline city '{}'. Pass e.g. 'set location Lucknow' or 'set coords 28.6 77.2 5.5'", arg);
+                        };
+                        let msg = self.study.set_location(loc, &self.memory);
+                        return Ok(CommandOutcome::with_drawer(
+                            "Prayer Location Updated",
+                            msg.clone(),
+                            vec![DrawerLine { tag: "NAMAZ".into(), text: msg, action_cmd: None }],
+                        ));
+                    }
+                    "allow" => {
+                        let term = if arg.is_empty() {
+                            self.study
+                                .lecture
+                                .as_ref()
+                                .map(|l| l.title.clone())
+                                .unwrap_or_else(|| "lecture".into())
+                        } else {
+                            arg
+                        };
+                        let msg = self.study.allow_term(&term, &self.memory);
+                        return Ok(CommandOutcome::simple(msg));
+                    }
+                    _ => {
+                        let lines: Vec<DrawerLine> = self
+                            .study
+                            .status_lines()
+                            .into_iter()
+                            .map(|l| DrawerLine { tag: "STUDY".into(), text: l, action_cmd: None })
+                            .collect();
+                        return Ok(CommandOutcome {
+                            status_line: "Study Mode Status".into(),
+                            spoken_text: None,
+                            drawer_title: Some("NEET Study Mode Overview".into()),
+                            drawer_lines: lines,
+                            copy_payload: None,
+                            workflow_suggestion: None,
+                        });
+                    }
+                }
+            }
+            Intent::Chat { raw } => {
+                let ctx = ChatContext {
+                    study_mode_active: self.study.active,
+                    study_block_note: self.study.badge_text(),
+                    next_namaz_note: self.study.namaz_countdown_text(),
+                    working_set_mb: sys_gov::get_working_set_mb(),
+                    recent_command: None,
+                };
+                if let Some(reply) = self.chat.respond(&raw, &ctx) {
+                    if let Some(guard) = self.study.check_internal_query(&raw, reply.is_off_topic_in_study) {
+                        if guard.return_to_lecture {
+                            return Ok(CommandOutcome {
+                                status_line: "__study_collapse_to_lecture".into(),
+                                spoken_text: guard.spoken_alert,
+                                drawer_title: None,
+                                drawer_lines: Vec::new(),
+                                copy_payload: None,
+                                workflow_suggestion: None,
+                            });
+                        }
+                        return Ok(CommandOutcome {
+                            status_line: guard.status_line,
+                            spoken_text: guard.spoken_alert,
+                            drawer_title: guard.drawer_title,
+                            drawer_lines: guard
+                                .drawer_lines
+                                .into_iter()
+                                .map(|t| DrawerLine { tag: "GUARD".into(), text: t, action_cmd: None })
+                                .collect(),
+                            copy_payload: None,
+                            workflow_suggestion: None,
+                        });
+                    }
+                    let mut lines = vec![DrawerLine {
+                        tag: "CHAT".into(),
+                        text: reply.text.clone(),
+                        action_cmd: None,
+                    }];
+                    for fu in reply.follow_ups {
+                        lines.push(DrawerLine {
+                            tag: "SUG".into(),
+                            text: fu.clone(),
+                            action_cmd: Some(fu),
+                        });
+                    }
+                    return Ok(CommandOutcome {
+                        status_line: reply.text.clone(),
+                        spoken_text: Some(reply.text.clone()),
+                        drawer_title: Some("F.R.I.D.A.Y.".into()),
+                        drawer_lines: lines,
+                        copy_payload: Some(reply.text),
+                        workflow_suggestion: None,
+                    });
+                }
+                Ok(CommandOutcome::simple("I'm listening—what would you like to do?"))
+            }
             Intent::FindFiles { query } => {
-                let hits = sys_gov::find_local_files(&query, 12);
+                let (hits, elapsed_ms) = self.fast_index.search_natural(&query, 16)?;
                 if hits.is_empty() {
-                    return Ok(CommandOutcome::simple(format!("No local files matched '{}'.", query)));
+                    return Ok(CommandOutcome::simple(format!(
+                        "No local files matched '{}' ({:.1} ms).",
+                        query, elapsed_ms
+                    )));
                 }
                 let lines = hits
                     .iter()
-                    .map(|f| DrawerLine {
-                        tag: "FILE".into(),
-                        text: format!("{} ({} KB) — {}", f.name, f.size_kb, f.path),
-                        action_cmd: Some(f.path.clone()),
+                    .map(|f| {
+                        let ps = f.full_path.to_string_lossy().into_owned();
+                        DrawerLine {
+                            tag: "FILE".into(),
+                            text: format!("{} ({} KB) — {}", f.file_name, f.size_kb, ps),
+                            action_cmd: Some(ps),
+                        }
                     })
                     .collect();
                 Ok(CommandOutcome {
-                    status_line: format!("Found {} file(s) for '{}'", hits.len(), query),
-                    spoken_text: None,
-                    drawer_title: Some(format!("Files matching '{}'", query)),
+                    status_line: format!("Found {} file(s) in {:.1} ms", hits.len(), elapsed_ms),
+                    spoken_text: Some(format!("Found {} files.", hits.len())),
+                    drawer_title: Some(format!("Fast OS Search ('{}' — {:.1} ms)", query, elapsed_ms)),
                     drawer_lines: lines,
-                    copy_payload: hits.first().map(|f| f.path.clone()),
+                    copy_payload: hits.first().map(|f| f.full_path.to_string_lossy().into_owned()),
                     workflow_suggestion: None,
                 })
             }
@@ -990,9 +1451,73 @@ impl AssistantCore {
                 Ok(CommandOutcome::simple(format!("Searching web for {}.", query)))
             }
             Intent::RawPassthrough { text } => {
-                let msg = self.launcher.launch(&text, Some(&self.memory))?;
-                Ok(CommandOutcome::simple(msg))
+                if let Ok(msg) = self.launcher.launch(&text, Some(&self.memory)) {
+                    return Ok(CommandOutcome::simple(msg));
+                }
+                let ctx = ChatContext {
+                    study_mode_active: self.study.active,
+                    study_block_note: self.study.badge_text(),
+                    next_namaz_note: self.study.namaz_countdown_text(),
+                    working_set_mb: sys_gov::get_working_set_mb(),
+                    recent_command: None,
+                };
+                if let Some(reply) = self.chat.respond(&text, &ctx) {
+                    return Ok(CommandOutcome::simple(reply.text));
+                }
+                if let Some(guard) = self.study.check_internal_query(&text, true) {
+                    return Ok(CommandOutcome {
+                        status_line: if guard.return_to_lecture {
+                            "__study_collapse_to_lecture".into()
+                        } else {
+                            guard.status_line
+                        },
+                        spoken_text: guard.spoken_alert,
+                        drawer_title: guard.drawer_title,
+                        drawer_lines: guard
+                            .drawer_lines
+                            .into_iter()
+                            .map(|t| DrawerLine { tag: "GUARD".into(), text: t, action_cmd: None })
+                            .collect(),
+                        copy_payload: None,
+                        workflow_suggestion: None,
+                    });
+                }
+                anyhow::bail!("No app, solver, or command matched '{}'", text)
             }
         }
     }
+}
+
+pub fn parse_schedule_window(raw: &str) -> Option<(u32, u32)> {
+    let low = raw.trim().to_lowercase();
+    let (a, b) = low
+        .split_once(" to ")
+        .or_else(|| low.split_once('-'))?;
+    Some((parse_time_token_min(a)?, parse_time_token_min(b)?))
+}
+
+fn parse_time_token_min(tok: &str) -> Option<u32> {
+    let t = tok.trim();
+    let is_pm = t.ends_with("pm");
+    let is_am = t.ends_with("am");
+    let digits = t
+        .trim_end_matches("pm")
+        .trim_end_matches("am")
+        .trim();
+    let (h, m) = if let Some((hs, ms)) = digits.split_once(':') {
+        (hs.trim().parse::<u32>().ok()?, ms.trim().parse::<u32>().ok()?)
+    } else {
+        (digits.parse::<u32>().ok()?, 0)
+    };
+    if m >= 60 || h > 24 {
+        return None;
+    }
+    let h24 = if is_pm && h < 12 {
+        h + 12
+    } else if is_am && h == 12 {
+        0
+    } else {
+        h % 24
+    };
+    Some(h24 * 60 + m)
 }

@@ -82,11 +82,24 @@ impl UniversalLauncher {
 
     pub fn grammar_terms(&self) -> Vec<String> {
         let mut out = vec![
-            "study mode".into(),
+            "enable study mode".into(),
+            "disable study mode".into(),
+            "i am back".into(),
+            "namaz times".into(),
             "dev mode".into(),
             "voice status".into(),
+            "voice test".into(),
+            "stop speaking".into(),
+            "pause talking".into(),
+            "resume talking".into(),
+            "next sentence".into(),
+            "solve screen".into(),
             "trim ram".into(),
             "analyze code".into(),
+            "artcraft status".into(),
+            "skip intro".into(),
+            "skip outro".into(),
+            "next episode".into(),
             "health".into(),
             "suggest".into(),
             "mute".into(),
@@ -97,8 +110,9 @@ impl UniversalLauncher {
         for k in self.builtin_uris.keys() {
             out.push(format!("open {}", k));
         }
-        for e in self.entries.iter().take(80) {
+        for e in self.entries.iter().take(120) {
             out.push(format!("open {}", e.name));
+            out.push(e.display_name.clone());
         }
         out
     }

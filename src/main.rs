@@ -1,18 +1,23 @@
 #![windows_subsystem = "windows"]
 
 mod artcraft;
+mod chat;
 mod coach;
 mod code_assist;
+mod fast_search;
 mod gui_auto;
 mod hud;
+mod image_intel;
 mod launcher;
 mod media_ctrl;
+mod namaz;
 mod nlu;
 mod observer;
 mod paths;
 mod private_search;
 mod router;
 mod solver;
+mod study_guard;
 mod sys_gov;
 mod video_editor;
 mod vision_ocr;
@@ -24,19 +29,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::RECT as WIN_RECT;
-use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
-use windows::Win32::UI::HiDpi::{
-    SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
-};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    DestroyWindow, DispatchMessageW, GetMessageW, GetSystemMetrics, PostMessageW, SetProcessDPIAware,
-    ShowWindow, TranslateMessage, MSG, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_SHOWNOACTIVATE,
-    WM_COMMAND, WM_HOTKEY,
+    DestroyWindow, DispatchMessageW, GetMessageW, PostMessageW, SetProcessDPIAware, ShowWindow,
+    TranslateMessage, MSG, SW_HIDE, SW_SHOWNOACTIVATE, WM_HOTKEY,
 };
 
 enum WorkerJob {
     ExecCommand(String),
+    ExecVoice(String),
     RankQuery(String),
     ScreenOcr,
     DiagnoseError,
@@ -125,7 +125,115 @@ fn shutdown_subsystems(
     }
 }
 
+fn dispatch_study_notification(
+    note: study_guard::GuardNotification,
+    core: &router::AssistantCore,
+    hud_state_w: &hud::HudState,
+    tts_w: &Option<Arc<voice::LocalTtsEngine>>,
+    inbox_w: &Mutex<UiInbox>,
+    hud_hwnd_raw: isize,
+) {
+    if let Some(ref alert) = note.spoken_alert {
+        if let Some(ref engine) = tts_w {
+            let _ = engine.speak(alert);
+        }
+    }
+    let drawer_lines: Vec<router::DrawerLine> = note
+        .drawer_lines
+        .into_iter()
+        .map(|line| router::DrawerLine {
+            tag: "STUDY".into(),
+            text: line,
+            action_cmd: None,
+        })
+        .collect();
+    let out = if note.return_to_lecture {
+        router::CommandOutcome {
+            status_line: "__study_collapse_to_lecture".into(),
+            spoken_text: None,
+            drawer_title: note.drawer_title,
+            drawer_lines,
+            copy_payload: None,
+            workflow_suggestion: None,
+        }
+    } else if let Some(title) = note.drawer_title {
+        router::CommandOutcome::with_drawer(title, note.status_line, drawer_lines)
+    } else {
+        router::CommandOutcome::simple(note.status_line)
+    };
+    hud_state_w.set_live_badges(
+        core.study.badge_text(),
+        core.study.namaz_countdown_text(),
+        None,
+    );
+    let pomo_on = core.pomodoro.is_active() || core.study.active;
+    if let Ok(mut box_g) = inbox_w.lock() {
+        box_g.command_outcome = Some(out);
+        box_g.pomo_active = Some(pomo_on);
+    }
+    post_ui(hud_hwnd_raw, hud::WM_APP_RESULT_READY);
+}
+
+fn run_command_job(
+    core: &mut router::AssistantCore,
+    cmd_text: &str,
+    hud_state_w: &hud::HudState,
+    tts_w: &Option<Arc<voice::LocalTtsEngine>>,
+    inbox_w: &Mutex<UiInbox>,
+    hud_hwnd_raw: isize,
+) {
+    if cmd_text.eq_ignore_ascii_case("quit") || cmd_text.eq_ignore_ascii_case("exit") {
+        unsafe {
+            PostMessageW(
+                std::ptr::null_mut(),
+                hud::WM_APP_TRAY_CMD,
+                hud::CMD_TRAY_QUIT,
+                0,
+            );
+        }
+        return;
+    }
+    let progress_cb = |pct: f32, msg: String| {
+        if let Ok(mut g) = hud_state_w.inner.lock() {
+            g.video_progress = Some((pct, msg));
+        }
+        post_ui(hud_hwnd_raw, hud::WM_APP_VIDEO_PROGRESS);
+    };
+    let outcome = match core.execute_command(cmd_text, &progress_cb) {
+        Ok(out) => {
+            if let Some(ref spoken) = out.spoken_text {
+                if let Some(ref engine) = tts_w {
+                    let _ = engine.speak(spoken);
+                }
+            }
+            out
+        }
+        Err(err) => router::CommandOutcome::simple(format!("Error: {}", err)),
+    };
+    hud_state_w.set_live_badges(
+        core.study.badge_text(),
+        core.study.namaz_countdown_text(),
+        None,
+    );
+    if !core.pomodoro.is_active() {
+        hud_state_w.set_timer(core.study.badge_text().unwrap_or_default());
+    }
+    let pomo_on = core.pomodoro.is_active() || core.study.active;
+    if let Ok(mut box_g) = inbox_w.lock() {
+        box_g.command_outcome = Some(outcome);
+        box_g.pomo_active = Some(pomo_on);
+    }
+    post_ui(hud_hwnd_raw, hud::WM_APP_RESULT_READY);
+    core.fast_index.trim_if_large();
+    sys_gov::trim_working_set();
+}
+
 fn run() -> Result<()> {
+    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+    use windows::Win32::UI::HiDpi::{
+        SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+    };
+
     // 1. COM Apartment + Per-Monitor DPI v2 awareness + Single-Instance Guard
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
@@ -147,11 +255,16 @@ fn run() -> Result<()> {
     let hud_hwnd = hud::create_hud_window(hud_state.clone(), saved_orb_pos)?;
     let overlay_hwnd = hud::create_numbered_overlay(hud_state.clone())?;
 
+    let fast_index = Arc::new(fast_search::FastFileIndex::new());
+    fast_index.warm_user_roots_async();
+
     let launcher = launcher::UniversalLauncher::new(&artcraft_entries);
     let grammar_terms = launcher.grammar_terms();
     let vault = coach::ZstdKnowledgeVault::load_or_seed(&app_paths.vault_path)?;
     memory.sync_vault_fts(vault.cards());
     let pomodoro = coach::PomodoroEngine::new();
+    let study = study_guard::StudyModeEngine::load_from_memory(&memory);
+    let chat = chat::ChatEngine::new();
     let sandbox = sys_gov::SafetySandbox::new(vec![
         app_paths.data_dir.clone(),
         app_paths.exe_dir.clone(),
@@ -176,14 +289,18 @@ fn run() -> Result<()> {
         let tts_w = tts.clone();
         let done_w = worker_done.clone();
         let hud_hwnd_raw = hud_hwnd as isize;
+        let fast_index_w = fast_index.clone();
 
         let mut core = router::AssistantCore {
             paths: app_paths.clone(),
             launcher,
             artcraft,
+            fast_index: fast_index_w,
             vault,
             memory,
             pomodoro,
+            study,
+            chat,
             sandbox,
             tts: tts_w.clone(),
             searxng_url: None,
@@ -192,6 +309,7 @@ fn run() -> Result<()> {
             pending_video_plan: None,
             clipboard_recent: None,
             hud_state: hud_state_w.clone(),
+            hud_hwnd_raw,
         };
 
         Some(
@@ -202,7 +320,11 @@ fn run() -> Result<()> {
 
                     while let Ok(job) = worker_rx.recv() {
                         match job {
-                            WorkerJob::Shutdown => break,
+                            WorkerJob::Shutdown => {
+                                core.study.save_state(&core.memory);
+                                core.fast_index.trim_if_large();
+                                break;
+                            }
                             WorkerJob::RankQuery(q) => {
                                 let matches = core.launcher.rank_matches(&q, Some(&core.memory), 6);
                                 if let Ok(mut box_g) = inbox_w.lock() {
@@ -211,78 +333,89 @@ fn run() -> Result<()> {
                                 post_ui(hud_hwnd_raw, hud::WM_APP_RESULT_READY);
                             }
                             WorkerJob::ExecCommand(cmd_text) => {
-                                let progress_cb = |pct: f32, msg: String| {
-                                    if let Ok(mut g) = hud_state_w.inner.lock() {
-                                        g.video_progress = Some((pct, msg));
-                                    }
-                                    post_ui(hud_hwnd_raw, hud::WM_APP_VIDEO_PROGRESS);
-                                };
-                                let outcome = match core.execute_command(&cmd_text, &progress_cb) {
-                                    Ok(out) => {
-                                        if let Some(ref spoken) = out.spoken_text {
-                                            if let Some(ref engine) = tts_w {
-                                                let _ = engine.speak(spoken);
-                                            }
-                                        }
-                                        out
-                                    }
-                                    Err(err) => {
-                                        router::CommandOutcome::simple(format!("Error: {}", err))
-                                    }
-                                };
-                                let pomo_on = core.pomodoro.is_active();
-                                if let Ok(mut box_g) = inbox_w.lock() {
-                                    box_g.command_outcome = Some(outcome);
-                                    box_g.pomo_active = Some(pomo_on);
-                                }
-                                post_ui(hud_hwnd_raw, hud::WM_APP_RESULT_READY);
-                                sys_gov::trim_working_set();
+                                run_command_job(
+                                    &mut core,
+                                    &cmd_text,
+                                    &hud_state_w,
+                                    &tts_w,
+                                    &inbox_w,
+                                    hud_hwnd_raw,
+                                );
+                            }
+                            WorkerJob::ExecVoice(raw_voice) => {
+                                let grammar = core.launcher.grammar_terms();
+                                let normalized =
+                                    voice::normalize_spoken_command(&raw_voice, &grammar);
+                                hud_state_w.set_status(format!(
+                                    "Heard: \"{}\" -> {}",
+                                    raw_voice.trim(),
+                                    normalized
+                                ));
+                                run_command_job(
+                                    &mut core,
+                                    &normalized,
+                                    &hud_state_w,
+                                    &tts_w,
+                                    &inbox_w,
+                                    hud_hwnd_raw,
+                                );
                             }
                             WorkerJob::ScreenOcr => {
-                                let outcome = unsafe {
-                                    let rect = WIN_RECT {
-                                        left: 0,
-                                        top: 0,
-                                        right: GetSystemMetrics(SM_CXSCREEN),
-                                        bottom: GetSystemMetrics(SM_CYSCREEN),
-                                    };
-                                    match vision_ocr::capture_dxgi_region(rect)
-                                        .and_then(|(b, w, h)| vision_ocr::ocr_bgra_buffer(&b, w, h))
-                                    {
-                                        Ok(text) if !text.trim().is_empty() => {
-                                            let _ = vision_ocr::write_clipboard_text(&text);
-                                            let lines = text
-                                                .lines()
-                                                .take(14)
-                                                .map(|l| router::DrawerLine {
-                                                    tag: "OCR".into(),
-                                                    text: l.to_string(),
-                                                    action_cmd: Some(format!(
-                                                        "__copy:{}",
-                                                        l.trim()
-                                                    )),
-                                                })
-                                                .collect();
-                                            router::CommandOutcome {
-                                                status_line: "Screen OCR copied to clipboard"
-                                                    .into(),
-                                                spoken_text: Some("Screen text copied.".into()),
-                                                drawer_title: Some(
-                                                    "Offline DXGI + WinRT OCR".into(),
+                                let outcome = match vision_ocr::read_screen_multilayer(
+                                    hud_hwnd_raw,
+                                    Some(&hud_state_w),
+                                    false,
+                                ) {
+                                    Ok(rep) if !rep.combined_text.trim().is_empty() => {
+                                        let _ = vision_ocr::write_clipboard_text(&rep.combined_text);
+                                        let mut lines = Vec::new();
+                                        if !rep.window_title.trim().is_empty() {
+                                            lines.push(router::DrawerLine {
+                                                tag: "WIN".into(),
+                                                text: format!(
+                                                    "{}{}",
+                                                    rep.window_title.trim(),
+                                                    if rep.dark_mode_inverted {
+                                                        " (dark-mode enhanced)"
+                                                    } else {
+                                                        ""
+                                                    }
                                                 ),
-                                                drawer_lines: lines,
-                                                copy_payload: Some(text),
-                                                workflow_suggestion: None,
-                                            }
+                                                action_cmd: None,
+                                            });
                                         }
-                                        Ok(_) => router::CommandOutcome::simple(
-                                            "No text detected on screen.",
-                                        ),
-                                        Err(e) => router::CommandOutcome::simple(format!(
-                                            "OCR failed: {}",
-                                            e
-                                        )),
+                                        for l in rep.combined_text.lines().take(18) {
+                                            lines.push(router::DrawerLine {
+                                                tag: "OCR".into(),
+                                                text: l.to_string(),
+                                                action_cmd: Some(format!("__copy:{}", l.trim())),
+                                            });
+                                        }
+                                        lines.push(router::DrawerLine {
+                                            tag: "ACT".into(),
+                                            text: "Solve this on-screen question step by step".into(),
+                                            action_cmd: Some("solve screen".into()),
+                                        });
+                                        router::CommandOutcome {
+                                            status_line: "Multi-layer screen text copied (HUD excluded)".into(),
+                                            spoken_text: Some(
+                                                "Screen text extracted and copied cleanly.".into(),
+                                            ),
+                                            drawer_title: Some(
+                                                "Multi-Layer Screen Reader (UIA + DXGI OCR)".into(),
+                                            ),
+                                            drawer_lines: lines,
+                                            copy_payload: Some(rep.combined_text),
+                                            workflow_suggestion: None,
+                                        }
                                     }
+                                    Ok(_) => router::CommandOutcome::simple(
+                                        "No readable text detected on screen.",
+                                    ),
+                                    Err(e) => router::CommandOutcome::simple(format!(
+                                        "OCR failed: {}",
+                                        e
+                                    )),
                                 };
                                 if let Ok(mut box_g) = inbox_w.lock() {
                                     box_g.command_outcome = Some(outcome);
@@ -295,19 +428,13 @@ fn run() -> Result<()> {
                                 let diag_text = if !clip.trim().is_empty() {
                                     clip
                                 } else {
-                                    unsafe {
-                                        let rect = WIN_RECT {
-                                            left: 0,
-                                            top: 0,
-                                            right: GetSystemMetrics(SM_CXSCREEN),
-                                            bottom: GetSystemMetrics(SM_CYSCREEN),
-                                        };
-                                        vision_ocr::capture_dxgi_region(rect)
-                                            .and_then(|(b, w, h)| {
-                                                vision_ocr::ocr_bgra_buffer(&b, w, h)
-                                            })
-                                            .unwrap_or_default()
-                                    }
+                                    vision_ocr::read_screen_multilayer(
+                                        hud_hwnd_raw,
+                                        Some(&hud_state_w),
+                                        true,
+                                    )
+                                    .map(|r| r.combined_text)
+                                    .unwrap_or_default()
                                 };
                                 let outcome = if let Some(fix) =
                                     vision_ocr::diagnose_offline_traceback(&diag_text)
@@ -370,22 +497,51 @@ fn run() -> Result<()> {
                                 sys_gov::trim_working_set();
                             }
                             WorkerJob::ForegroundSwitch(ev) => {
-                                let now_epoch = Local::now().timestamp();
-                                let prev_ref = last_fg.as_ref().map(|(a, ts)| (a.as_str(), *ts));
-                                let _ = core.memory.record_foreground_switch(
-                                    prev_ref,
-                                    &ev.app_name,
-                                    &ev.window_title,
-                                );
-                                last_fg = Some((ev.app_name, now_epoch));
+                                if !ev.is_title_change {
+                                    let now_epoch = Local::now().timestamp();
+                                    let prev_ref = last_fg.as_ref().map(|(a, ts)| (a.as_str(), *ts));
+                                    let _ = core.memory.record_foreground_switch(
+                                        prev_ref,
+                                        &ev.app_name,
+                                        &ev.window_title,
+                                    );
+                                    last_fg = Some((ev.app_name.clone(), now_epoch));
+                                }
+                                if let Some(note) = core.study.on_foreground_event(&ev) {
+                                    dispatch_study_notification(
+                                        note,
+                                        &core,
+                                        &hud_state_w,
+                                        &tts_w,
+                                        &inbox_w,
+                                        hud_hwnd_raw,
+                                    );
+                                } else {
+                                    hud_state_w.set_live_badges(
+                                        core.study.badge_text(),
+                                        core.study.namaz_countdown_text(),
+                                        None,
+                                    );
+                                }
                             }
                             WorkerJob::ClipboardUpdated(txt) => {
                                 core.clipboard_recent = Some(txt.clone());
                                 let _ = core.memory.pin_clip(&txt);
                             }
                             WorkerJob::PomodoroTick => {
-                                let (countdown, nudge) = core.pomodoro.tick();
-                                hud_state_w.set_timer(countdown);
+                                let (pomo_countdown, nudge) = core.pomodoro.tick();
+                                let study_note = core.study.tick(&core.memory);
+                                let timer_label = if !pomo_countdown.is_empty() {
+                                    pomo_countdown
+                                } else {
+                                    core.study.badge_text().unwrap_or_default()
+                                };
+                                hud_state_w.set_timer(timer_label);
+                                hud_state_w.set_live_badges(
+                                    core.study.badge_text(),
+                                    core.study.namaz_countdown_text(),
+                                    None,
+                                );
                                 if let Some(alert) = nudge {
                                     if let Some(ref engine) = tts_w {
                                         let _ = engine.speak(&alert);
@@ -394,12 +550,27 @@ fn run() -> Result<()> {
                                         box_g.command_outcome =
                                             Some(router::CommandOutcome::simple(alert));
                                     }
+                                    let pomo_on = core.pomodoro.is_active() || core.study.active;
+                                    if let Ok(mut box_g) = inbox_w.lock() {
+                                        box_g.pomo_active = Some(pomo_on);
+                                    }
+                                    post_ui(hud_hwnd_raw, hud::WM_APP_RESULT_READY);
+                                } else if let Some(note) = study_note {
+                                    dispatch_study_notification(
+                                        note,
+                                        &core,
+                                        &hud_state_w,
+                                        &tts_w,
+                                        &inbox_w,
+                                        hud_hwnd_raw,
+                                    );
+                                } else {
+                                    let pomo_on = core.pomodoro.is_active() || core.study.active;
+                                    if let Ok(mut box_g) = inbox_w.lock() {
+                                        box_g.pomo_active = Some(pomo_on);
+                                    }
+                                    post_ui(hud_hwnd_raw, hud::WM_APP_RESULT_READY);
                                 }
-                                let pomo_on = core.pomodoro.is_active();
-                                if let Ok(mut box_g) = inbox_w.lock() {
-                                    box_g.pomo_active = Some(pomo_on);
-                                }
-                                post_ui(hud_hwnd_raw, hud::WM_APP_RESULT_READY);
                             }
                             WorkerJob::SaveOrbPos(x, y) => {
                                 core.memory.save_orb_position(x, y);
@@ -462,6 +633,9 @@ fn run() -> Result<()> {
                     if let Some(out) = outcome {
                         if out.status_line == "__toggle_game_lock" {
                             hud::toggle_game_lock(hud_hwnd, &hud_state);
+                        } else if out.status_line == "__study_collapse_to_lecture" {
+                            hud_state.set_status("Returned focus to active study lecture");
+                            hud::collapse_to_orb(hud_hwnd, &hud_state);
                         } else {
                             hud_state.apply_outcome(hud_hwnd, out);
                         }
@@ -518,16 +692,17 @@ fn run() -> Result<()> {
                         .ok()
                         .and_then(|mut g| g.pending_voice_text.take());
                     if let Some(txt) = spoken {
-                        hud_state.set_status(format!("Heard: {}", txt));
-                        let _ = worker_tx.send(WorkerJob::ExecCommand(txt));
+                        hud_state.set_status(format!("Heard: \"{}\"", txt));
+                        hud::start_anim_if_needed(hud_hwnd, &hud_state);
+                        let _ = worker_tx.send(WorkerJob::ExecVoice(txt));
                     }
                 }
-                hud::WM_APP_TRAY_CMD | WM_COMMAND => match msg.wParam & 0xFFFF {
+                hud::WM_APP_TRAY_CMD => match msg.wParam & 0xFFFF {
                     hud::CMD_TRAY_PALETTE => hud::open_command_palette(hud_hwnd, &hud_state),
                     hud::CMD_TRAY_TOGGLE_HUD => hud::toggle_hud_visibility(hud_hwnd, &hud_state),
                     hud::CMD_TRAY_GAME_LOCK => hud::toggle_game_lock(hud_hwnd, &hud_state),
                     hud::CMD_TRAY_STUDY_MODE => {
-                        let _ = worker_tx.send(WorkerJob::ExecCommand("study mode".into()));
+                        let _ = worker_tx.send(WorkerJob::ExecCommand("toggle study mode".into()));
                     }
                     hud::CMD_TRAY_DEV_MODE => {
                         let _ = worker_tx.send(WorkerJob::ExecCommand("dev mode".into()));

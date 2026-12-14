@@ -8,36 +8,41 @@ use windows_sys::Win32::System::Threading::{
 use windows_sys::Win32::UI::Accessibility::{
     SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK,
 };
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId, PostMessageW,
+};
 
 const EVENT_SYSTEM_FOREGROUND: u32 = 0x0003;
+const EVENT_OBJECT_NAMECHANGE: u32 = 0x800C;
 const WINEVENT_OUTOFCONTEXT: u32 = 0x0000;
 const WINEVENT_SKIPOWNPROCESS: u32 = 0x0002;
-use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetWindowTextW, GetWindowThreadProcessId, PostMessageW,
-};
 
 #[derive(Debug, Clone)]
 pub struct ForegroundSwitchEvent {
+    pub hwnd_raw: isize,
     pub app_name: String,
     pub window_title: String,
+    pub is_title_change: bool,
 }
 
 pub const WM_APP_FOREGROUND_SWITCH: u32 = windows_sys::Win32::UI::WindowsAndMessaging::WM_APP + 12;
 
-static OBS_SENDER: Mutex<Option<(mpsc::Sender<ForegroundSwitchEvent>, isize)>> = Mutex::new(None);
+static OBS_SENDER: Mutex<Option<(mpsc::Sender<ForegroundSwitchEvent>, isize, String)>> =
+    Mutex::new(None);
 
 pub struct ForegroundObserver {
-    hook: HWINEVENTHOOK,
+    fg_hook: HWINEVENTHOOK,
+    title_hook: HWINEVENTHOOK,
 }
 
 impl ForegroundObserver {
     pub fn install(notify_hwnd: HWND) -> (Self, mpsc::Receiver<ForegroundSwitchEvent>) {
         let (tx, rx) = mpsc::channel();
         if let Ok(mut guard) = OBS_SENDER.lock() {
-            *guard = Some((tx, notify_hwnd as isize));
+            *guard = Some((tx, notify_hwnd as isize, String::new()));
         }
 
-        let hook = unsafe {
+        let fg_hook = unsafe {
             SetWinEventHook(
                 EVENT_SYSTEM_FOREGROUND,
                 EVENT_SYSTEM_FOREGROUND,
@@ -48,15 +53,29 @@ impl ForegroundObserver {
                 WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
             )
         };
-        (Self { hook }, rx)
+        let title_hook = unsafe {
+            SetWinEventHook(
+                EVENT_OBJECT_NAMECHANGE,
+                EVENT_OBJECT_NAMECHANGE,
+                std::ptr::null_mut(),
+                Some(win_event_proc),
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+            )
+        };
+        (Self { fg_hook, title_hook }, rx)
     }
 }
 
 impl Drop for ForegroundObserver {
     fn drop(&mut self) {
         unsafe {
-            if !self.hook.is_null() {
-                UnhookWinEvent(self.hook);
+            if !self.fg_hook.is_null() {
+                UnhookWinEvent(self.fg_hook);
+            }
+            if !self.title_hook.is_null() {
+                UnhookWinEvent(self.title_hook);
             }
         }
         if let Ok(mut guard) = OBS_SENDER.lock() {
@@ -70,11 +89,20 @@ unsafe extern "system" fn win_event_proc(
     event: u32,
     hwnd: HWND,
     idobject: i32,
-    _idchild: i32,
+    idchild: i32,
     _ideventthread: u32,
     _dwmseventtime: u32,
 ) {
-    if event != EVENT_SYSTEM_FOREGROUND || idobject != 0 || hwnd.is_null() {
+    if idobject != 0 || idchild != 0 || hwnd.is_null() {
+        return;
+    }
+    let is_title_change = event == EVENT_OBJECT_NAMECHANGE;
+    if is_title_change {
+        // Ignore background/unfocused window title noise (0% overhead on unfocused updates)
+        if hwnd != GetForegroundWindow() {
+            return;
+        }
+    } else if event != EVENT_SYSTEM_FOREGROUND {
         return;
     }
 
@@ -84,7 +112,7 @@ unsafe extern "system" fn win_event_proc(
         return;
     }
 
-    let mut title_buf = [0u16; 160];
+    let mut title_buf = [0u16; 256];
     let tlen = GetWindowTextW(hwnd, title_buf.as_mut_ptr(), title_buf.len() as i32);
     let title = if tlen > 0 {
         String::from_utf16_lossy(&title_buf[..tlen as usize])
@@ -126,12 +154,19 @@ unsafe extern "system" fn win_event_proc(
         return;
     }
 
-    if let Ok(guard) = OBS_SENDER.try_lock() {
-        if let Some((ref tx, hwnd_raw)) = *guard {
+    let sig = format!("{}:{}:{}", hwnd as isize, exe, title);
+    if let Ok(mut guard) = OBS_SENDER.try_lock() {
+        if let Some((ref tx, hwnd_raw, ref mut last_sig)) = *guard {
+            if *last_sig == sig {
+                return;
+            }
+            *last_sig = sig;
             if tx
                 .send(ForegroundSwitchEvent {
+                    hwnd_raw: hwnd as isize,
                     app_name: exe,
                     window_title: title,
+                    is_title_change,
                 })
                 .is_ok()
                 && hwnd_raw != 0

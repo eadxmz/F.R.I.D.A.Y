@@ -61,14 +61,66 @@ fn wipe_string(s: &mut String) {
     s.clear();
 }
 
+pub fn normalize_search_query(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let mut collapsed = String::with_capacity(trimmed.len());
+    let mut prev = '\0';
+    let mut run = 0usize;
+    for ch in trimmed.chars() {
+        if ch.is_alphabetic() && ch.to_lowercase().next() == Some(prev) {
+            run += 1;
+            if run <= 2 {
+                collapsed.push(ch);
+            }
+        } else {
+            prev = ch.to_lowercase().next().unwrap_or(ch);
+            run = 1;
+            collapsed.push(ch);
+        }
+    }
+    let words: Vec<String> = collapsed
+        .split_whitespace()
+        .filter(|w| !matches!(w.to_lowercase().as_str(), "pls" | "plz" | "uh" | "um" | "bro"))
+        .map(|w| {
+            let lw = w.to_lowercase();
+            match lw.as_str() {
+                "nahh" => "nah".into(),
+                "whatt" => "what".into(),
+                "whyy" => "why".into(),
+                "hii" => "hi".into(),
+                _ => w.to_string(),
+            }
+        })
+        .collect();
+    words.join(" ")
+}
+
 pub fn search_ephemeral(query: &str, searxng_base: Option<&str>) -> Result<PrivateSearchReport> {
-    let q = query.trim();
+    let q_owned = normalize_search_query(query);
+    let q = q_owned.trim();
     if q.is_empty() {
         bail!("Specify a private search query");
     }
     let lower = q.to_lowercase();
 
-    // 1. Direct specialized endpoints (docs.rs / MDN / Wiktionary / Wikipedia)
+    // Casual non-informational exclamations resolve locally without hammering web endpoints
+    if matches!(
+        lower.as_str(),
+        "nah" | "nope" | "lol" | "haha" | "hm" | "hmm" | "bruh" | "idk" | "k"
+    ) {
+        return Ok(PrivateSearchReport {
+            summary: format!("No search needed for casual remark '{}'.", q),
+            key_points: vec![format!(
+                "Normalized noisy query '{}' -> '{}' locally with zero web trace.",
+                query.trim(),
+                q
+            )],
+            hits: Vec::new(),
+            source_note: "Ephemeral local query normalizer (zero history)".into(),
+        });
+    }
+
+    // 1. Direct specialized endpoints (docs.rs / MDN / Wiktionary / PubChem / SearXNG)
     if let Some(crate_name) = lower.strip_prefix("docs.rs ").or_else(|| lower.strip_prefix("docsrs ")) {
         return fetch_docs_rs(crate_name.trim());
     }
@@ -90,21 +142,36 @@ pub fn search_ephemeral(query: &str, searxng_base: Option<&str>) -> Result<Priva
         }
     }
 
-    // 2. Try Wikipedia REST summary for encyclopedic queries + DuckDuckGo HTML/Lite in parallel/sequence
+    // 2. Multi-provider zero-history fallback chain in volatile RAM
     let mut hits = Vec::new();
     let mut corpus = String::new();
     let mut source_tags = Vec::new();
 
-    if let Ok((wiki_title, wiki_url, wiki_extract)) = fetch_wikipedia_summary(q) {
+    if let Ok((wiki_title, wiki_url, wiki_extract)) = fetch_wikipedia_summary(q)
+        .or_else(|_| fetch_wikipedia_opensearch(q))
+    {
         if !wiki_extract.is_empty() {
             corpus.push_str(&wiki_extract);
             corpus.push(' ');
             hits.push(SearchHit {
                 title: format!("Wikipedia: {}", wiki_title),
                 url: wiki_url,
-                snippet: wiki_extract.chars().take(240).collect(),
+                snippet: wiki_extract.chars().take(360).collect(),
             });
             source_tags.push("Wikipedia");
+        }
+    }
+
+    if let Ok((ddg_title, ddg_url, ddg_abs)) = fetch_ddg_instant_answer(q) {
+        if !ddg_abs.is_empty() {
+            corpus.push_str(&ddg_abs);
+            corpus.push(' ');
+            hits.push(SearchHit {
+                title: ddg_title,
+                url: ddg_url,
+                snippet: ddg_abs.chars().take(360).collect(),
+            });
+            source_tags.push("DuckDuckGo IA");
         }
     }
 
@@ -123,27 +190,70 @@ pub fn search_ephemeral(query: &str, searxng_base: Option<&str>) -> Result<Priva
         }
     }
 
-    // If DuckDuckGo HTML returned sparse snippets, also extract main readability text from top hit
-    if let Some(first_non_wiki) = hits.iter().find(|h| !h.url.contains("wikipedia.org")) {
-        let fetch_url = first_non_wiki.url.clone();
-        if let Ok(page_html) = winhttp_get_text(&fetch_url) {
-            let clean_text = extract_readability_text(&page_html);
-            if clean_text.len() > 160 {
-                corpus.push_str(&clean_text);
-                source_tags.push("Readability Extract");
+    // Technical / STEM academic API fallback (StackExchange & PubChem)
+    if hits.len() < 2 {
+        if let Ok(se_hits) = fetch_stackexchange(q) {
+            if !se_hits.is_empty() {
+                source_tags.push("StackExchange");
+                for h in se_hits {
+                    if !h.snippet.is_empty() {
+                        corpus.push_str(&h.snippet);
+                        corpus.push_str(". ");
+                    }
+                    hits.push(h);
+                }
+            }
+        }
+    }
+    if hits.is_empty() {
+        if let Ok(brave_hits) = fetch_brave_html_fallback(q) {
+            if !brave_hits.is_empty() {
+                source_tags.push("Brave HTML");
+                for h in brave_hits.into_iter().take(4) {
+                    if !h.snippet.is_empty() {
+                        corpus.push_str(&h.snippet);
+                        corpus.push_str(". ");
+                    }
+                    hits.push(h);
+                }
             }
         }
     }
 
-    if hits.is_empty() && corpus.trim().is_empty() {
-        bail!("Private search returned no reachable results (offline or blocked)");
+    // 3. Private Research Mode: fetch up to 2 authoritative non-wiki hits & summarize via Readability + TextRank
+    let mut fetched_pages = 0usize;
+    let urls_to_read: Vec<String> = hits
+        .iter()
+        .filter(|h| !h.url.contains("wikipedia.org") && !h.url.is_empty())
+        .map(|h| h.url.clone())
+        .take(2)
+        .collect();
+    for fetch_url in urls_to_read {
+        if let Ok(page_html) = winhttp_get_text(&fetch_url) {
+            let clean_text = extract_readability_text(&page_html);
+            if clean_text.len() > 140 {
+                corpus.push(' ');
+                corpus.push_str(&clean_text);
+                fetched_pages += 1;
+            }
+        }
+    }
+    if fetched_pages > 0 {
+        source_tags.push("Readability Research");
     }
 
-    let key_points = extractive_summarize_textrank(&corpus, q, 4);
+    if hits.is_empty() && corpus.trim().is_empty() {
+        bail!("Private search returned no reachable results (check internet connectivity)");
+    }
+
+    let key_points = extractive_summarize_textrank(&corpus, q, 5);
     let summary = if key_points.is_empty() {
-        hits.first()
-            .map(|h| h.snippet.clone())
-            .unwrap_or_else(|| "Results found.".into())
+        hits.iter()
+            .filter(|h| !h.snippet.is_empty())
+            .take(2)
+            .map(|h| h.snippet.as_str())
+            .collect::<Vec<_>>()
+            .join(" ")
     } else {
         key_points.join(" ")
     };
@@ -315,6 +425,108 @@ fn fetch_searxng(base_url: &str, query: &str) -> Result<PrivateSearchReport> {
         hits,
         source_note: "Ephemeral self-hosted SearXNG (zero history)".into(),
     })
+}
+
+fn fetch_wikipedia_opensearch(query: &str) -> Result<(String, String, String)> {
+    let clean = query
+        .trim_start_matches("what is ")
+        .trim_start_matches("explain ")
+        .trim();
+    let url = format!(
+        "https://en.wikipedia.org/w/api.php?action=opensearch&search={}&limit=2&namespace=0&format=json",
+        url_encode(clean)
+    );
+    let body = winhttp_get_text(&url)?;
+    let arr: Vec<serde_json::Value> = serde_json::from_str(&body)?;
+    let title = arr.get(1).and_then(|a| a.get(0)).and_then(|s| s.as_str()).context("No wiki title")?.to_string();
+    let link = arr.get(3).and_then(|a| a.get(0)).and_then(|s| s.as_str()).unwrap_or("").to_string();
+    if let Ok((t, u, ext)) = fetch_wikipedia_summary(&title) {
+        return Ok((t, u, ext));
+    }
+    Ok((title.clone(), link, format!("Wikipedia article: {}", title)))
+}
+
+pub fn parse_ddg_instant_json(json_str: &str) -> Option<(String, String, String)> {
+    let v: serde_json::Value = serde_json::from_str(json_str).ok()?;
+    let abs = v.get("AbstractText").and_then(|x| x.as_str()).unwrap_or("").trim();
+    if !abs.is_empty() {
+        let heading = v.get("Heading").and_then(|x| x.as_str()).unwrap_or("DuckDuckGo Summary").to_string();
+        let url = v.get("AbstractURL").and_then(|x| x.as_str()).map(strip_tracking_params).unwrap_or_default();
+        return Some((heading, url, abs.to_string()));
+    }
+    let ans = v.get("Answer").and_then(|x| x.as_str()).unwrap_or("").trim();
+    if !ans.is_empty() {
+        return Some(("DuckDuckGo Instant Answer".into(), String::new(), ans.to_string()));
+    }
+    None
+}
+
+fn fetch_ddg_instant_answer(query: &str) -> Result<(String, String, String)> {
+    let url = format!(
+        "https://api.duckduckgo.com/?q={}&format=json&no_html=1&skip_disambig=1",
+        url_encode(query)
+    );
+    let body = winhttp_get_text(&url)?;
+    parse_ddg_instant_json(&body).context("No DDG instant abstract")
+}
+
+fn fetch_stackexchange(query: &str) -> Result<Vec<SearchHit>> {
+    let ql = query.to_lowercase();
+    let site = if ql.contains("physics") || ql.contains("velocity") || ql.contains("optics") || ql.contains("ohm") {
+        "physics"
+    } else if ql.contains("chemistry") || ql.contains("reaction") || ql.contains("molar") || ql.contains("ph") {
+        "chemistry"
+    } else {
+        "stackoverflow"
+    };
+    let url = format!(
+        "https://api.stackexchange.com/2.3/search/advanced?order=desc&sort=relevance&site={}&pagesize=3&q={}",
+        site,
+        url_encode(query)
+    );
+    let body = winhttp_get_text(&url)?;
+    let v: serde_json::Value = serde_json::from_str(&body)?;
+    let items = v.get("items").and_then(|x| x.as_array()).context("No SE items")?;
+    let mut hits = Vec::new();
+    for item in items.iter().take(3) {
+        let title = strip_html_tags(item.get("title").and_then(|x| x.as_str()).unwrap_or(""));
+        let link = strip_tracking_params(item.get("link").and_then(|x| x.as_str()).unwrap_or(""));
+        let score = item.get("score").and_then(|x| x.as_i64()).unwrap_or(0);
+        if !title.is_empty() && !link.is_empty() {
+            hits.push(SearchHit {
+                title: format!("[{}] {}", site, title),
+                url: link,
+                snippet: format!("Community score {} — {}", score, title),
+            });
+        }
+    }
+    Ok(hits)
+}
+
+fn fetch_brave_html_fallback(query: &str) -> Result<Vec<SearchHit>> {
+    let url = format!("https://search.brave.com/search?q={}&source=web", url_encode(query));
+    let html = winhttp_get_text(&url)?;
+    let mut hits = Vec::new();
+    for chunk in html.split("href=\"https://").skip(1).take(12) {
+        let link_end = chunk.find('"').unwrap_or(0);
+        if link_end == 0 {
+            continue;
+        }
+        let raw_url = format!("https://{}", &chunk[..link_end]);
+        if raw_url.contains("brave.com") || raw_url.contains("w3.org") {
+            continue;
+        }
+        let clean = strip_tracking_params(&raw_url);
+        let text = strip_html_tags(&chunk[link_end..].chars().take(260).collect::<String>());
+        if text.split_whitespace().count() >= 4 && !hits.iter().any(|h: &SearchHit| h.url == clean) {
+            hits.push(SearchHit {
+                title: text.chars().take(70).collect(),
+                url: clean,
+                snippet: text,
+            });
+        }
+    }
+    Ok(hits)
 }
 
 // ---------------- Ephemeral WinHTTP Client (Zero Cookies, Zero Cache, No Referer) ----------------
@@ -854,5 +1066,19 @@ mod tests {
         let top = extractive_summarize_textrank(text, "rust memory safety", 2);
         assert_eq!(top.len(), 2);
         assert!(top.iter().any(|s| s.contains("Rust") || s.contains("Ownership")));
+    }
+
+    #[test]
+    fn test_noisy_query_normalization_and_instant_json() {
+        assert_eq!(normalize_search_query("nahhhhh"), "nah");
+        assert_eq!(normalize_search_query("whattt is entropy pls"), "what is entropy");
+        let rep = search_ephemeral("nahhhhh", None).unwrap();
+        assert!(rep.summary.contains("casual remark"));
+
+        let mock_ia = r#"{"Heading":"Entropy","AbstractText":"Entropy measures thermodynamic disorder.","AbstractURL":"https://en.wikipedia.org/wiki/Entropy?utm_source=ddg"}"#;
+        let (h, u, a) = parse_ddg_instant_json(mock_ia).unwrap();
+        assert_eq!(h, "Entropy");
+        assert_eq!(u, "https://en.wikipedia.org/wiki/Entropy");
+        assert!(a.contains("disorder"));
     }
 }

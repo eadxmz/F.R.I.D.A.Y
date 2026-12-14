@@ -8,12 +8,16 @@ pub enum Intent {
     ListLearned,
     SuggestRoutine,
     SolveStem { query: String },
+    SolveScreen,
     PrivateSearch { query: String, searxng_set: Option<String> },
     AnalyzeCode { target: Option<String> },
+    AnalyzeImage { target: Option<String>, reverse_web: bool },
     VideoEdit { instruction: String },
     ArtCraft { command: String },
     MediaControl { action: crate::media_ctrl::MediaAction },
     VoiceControl { action: String },
+    StudyControl { action: String, arg: String },
+    Chat { raw: String },
     SetReminder { minutes: f64, message: String },
     AudioControl { action: String },
     NoteCommand { action: String, text: String },
@@ -196,6 +200,12 @@ pub fn split_compound_clauses(raw: &str) -> Vec<String> {
         || lower.starts_with("balance ")
         || lower.starts_with("edit ")
         || lower.starts_with("note ")
+        || lower.starts_with("create ")
+        || lower.starts_with("make ")
+        || lower.starts_with("what is ")
+        || lower.starts_with("find ")
+        || lower.starts_with("search ")
+        || lower.starts_with("research ")
         || lower.starts_with("g ")
     {
         return vec![trimmed.to_string()];
@@ -309,10 +319,21 @@ fn parse_single_intent(raw: &str, prev_target: Option<&str>) -> Intent {
         return Intent::SuggestRoutine;
     }
 
-    // Voice & TTS setup / diagnostics
+    // Voice & TTS controls / setup / diagnostics
     if matches!(
         lower.as_str(),
-        "voice status" | "voice test" | "test voice" | "mic test" | "setup voice" | "install voice" | "install irish voice"
+        "voice status"
+            | "voice test"
+            | "test voice"
+            | "mic test"
+            | "setup voice"
+            | "install voice"
+            | "install irish voice"
+            | "stop speaking"
+            | "stop talking"
+            | "pause talking"
+            | "resume talking"
+            | "next sentence"
     ) {
         return Intent::VoiceControl { action: lower };
     }
@@ -322,7 +343,64 @@ fn parse_single_intent(raw: &str, prev_target: Option<&str>) -> Intent {
         };
     }
 
-    // ArtCraft Suite integration ("open x in filmcraft", "edit y in photocraft", "pdfcraft info ...", "artcraft")
+    // Autonomous NEET Study Mode & Namaz Controls (must precede generic chat/workspace!)
+    if matches!(
+        lower.as_str(),
+        "enable study mode" | "start study mode" | "study mode on" | "study mode"
+    ) {
+        return Intent::StudyControl { action: "enable".into(), arg: String::new() };
+    }
+    if matches!(lower.as_str(), "disable study mode" | "stop study mode" | "study mode off") {
+        return Intent::StudyControl { action: "disable".into(), arg: String::new() };
+    }
+    if matches!(lower.as_str(), "toggle study mode") {
+        return Intent::StudyControl { action: "toggle".into(), arg: String::new() };
+    }
+    if matches!(lower.as_str(), "study status" | "study log") {
+        return Intent::StudyControl { action: "status".into(), arg: String::new() };
+    }
+    if matches!(
+        lower.as_str(),
+        "i am back" | "im back" | "i'm back" | "back to study" | "resume study"
+    ) {
+        return Intent::StudyControl { action: "im_back".into(), arg: String::new() };
+    }
+    if matches!(lower.as_str(), "namaz" | "namaz times" | "prayer times" | "jafari times" | "azan times") {
+        return Intent::StudyControl { action: "namaz_times".into(), arg: String::new() };
+    }
+    if let Some(rest) = strip_ci(&cmd, &lower, &["set study schedule ", "study schedule "]) {
+        return Intent::StudyControl { action: "set_schedule".into(), arg: rest.trim().into() };
+    }
+    if let Some(rest) = strip_ci(&cmd, &lower, &["set location ", "set prayer location ", "set coords "]) {
+        return Intent::StudyControl { action: "set_location".into(), arg: rest.trim().into() };
+    }
+    if let Some(rest) = strip_ci(&cmd, &lower, &["allow this tab", "allow topic ", "allow in study "]) {
+        return Intent::StudyControl { action: "allow".into(), arg: rest.trim().into() };
+    }
+
+    // On-screen question / formula solver
+    if matches!(
+        lower.as_str(),
+        "solve screen" | "solve this" | "solve on screen" | "solve question" | "solve the screen"
+    ) {
+        return Intent::SolveScreen;
+    }
+
+    // Image analysis & web visual lookup
+    if matches!(lower.as_str(), "analyze clipboard image" | "reverse search screen" | "find this image on the web" | "reverse image screen") {
+        return Intent::AnalyzeImage {
+            target: None,
+            reverse_web: lower.contains("reverse") || lower.contains("web"),
+        };
+    }
+    if let Some(rest) = strip_ci(&cmd, &lower, &["analyze image ", "inspect image ", "reverse image ", "find image "]) {
+        return Intent::AnalyzeImage {
+            target: Some(rest.trim().trim_matches('"').to_string()),
+            reverse_web: lower.contains("reverse") || lower.contains("find "),
+        };
+    }
+
+    // ArtCraft Suite orchestration ("create formatted word doc...", "make a presentation...", "import x into filmcraft", "open x in pdfcraft")
     if is_artcraft_intent(&lower) {
         return Intent::ArtCraft { command: cmd };
     }
@@ -364,6 +442,11 @@ fn parse_single_intent(raw: &str, prev_target: Option<&str>) -> Intent {
         return Intent::AnalyzeCode { target: arg };
     }
 
+    // Symbolic STEM / Math Solver (checked BEFORE PrivateSearch when clear math/STEM query!)
+    if crate::solver::try_solve(&cmd).is_some() {
+        return Intent::SolveStem { query: cmd };
+    }
+
     // Private Search triggers
     if let Some(url) = lower.strip_prefix("set searxng ") {
         return Intent::PrivateSearch {
@@ -392,11 +475,6 @@ fn parse_single_intent(raw: &str, prev_target: Option<&str>) -> Intent {
     }
     if let Some(q) = strip_ci(&cmd, &lower, &["g ", "google "]) {
         return Intent::WebBrowserSearch { query: q.trim().to_string() };
-    }
-
-    // Symbolic STEM / Math Solver (before fallback)
-    if crate::solver::try_solve(&cmd).is_some() {
-        return Intent::SolveStem { query: cmd };
     }
 
     // Notes & Files
@@ -547,6 +625,11 @@ fn parse_single_intent(raw: &str, prev_target: Option<&str>) -> Intent {
         return build_open_intent(rest);
     }
 
+    // Conversational Personality fallback (greetings, jokes, small talk, time, gratitude, follow-ups)
+    if crate::chat::ChatEngine::is_casual_chat(&cmd) {
+        return Intent::Chat { raw: cmd };
+    }
+
     Intent::RawPassthrough { text: cmd }
 }
 
@@ -619,6 +702,30 @@ fn strip_ci<'a>(orig: &'a str, lower: &str, prefixes: &[&str]) -> Option<&'a str
 
 fn is_artcraft_intent(lower: &str) -> bool {
     if lower == "artcraft" || lower == "artcraft status" {
+        return true;
+    }
+    for pref in [
+        "create a formatted word doc about ",
+        "create formatted word doc about ",
+        "create a word doc about ",
+        "create word doc about ",
+        "create a word document on ",
+        "create a word document about ",
+        "write a formatted doc about ",
+        "create document about ",
+        "make a presentation on ",
+        "make a presentation about ",
+        "create a presentation on ",
+        "create a presentation about ",
+        "create presentation on ",
+        "make slides on ",
+        "create slides about ",
+    ] {
+        if lower.starts_with(pref) {
+            return true;
+        }
+    }
+    if lower.contains("into filmcraft") || lower.contains("to filmcraft") {
         return true;
     }
     for app in ["filmcraft", "photocraft", "wordcraft", "deckcraft", "gridcraft", "pdfcraft"] {

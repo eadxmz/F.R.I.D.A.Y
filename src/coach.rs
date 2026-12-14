@@ -148,6 +148,18 @@ impl ZstdKnowledgeVault {
             let blob = std::fs::read(path).context("Failed to read vault.zst")?;
             let mut v = Self::from_compressed_blob(&blob)?;
             v.vault_path = path.to_path_buf();
+            // Merge any newly shipped built-in NEET/JEE cards not yet in vault.zst
+            let existing: HashSet<String> = v.cards.iter().map(|c| c.id.clone()).collect();
+            let mut added_new = false;
+            for card in Self::default_seed_cards() {
+                if !existing.contains(&card.id) {
+                    v.cards.push(card);
+                    added_new = true;
+                }
+            }
+            if added_new {
+                let _ = v.save();
+            }
             return Ok(v);
         }
 
@@ -408,6 +420,102 @@ impl ZstdKnowledgeVault {
                 prompt: "How do you safely share mutable state across threads in Rust?".into(),
                 answer: "Wrap T in Arc<Mutex<T>> or Arc<RwLock<T>>, or isolate !Send types inside an actor thread with std::sync::mpsc.".into(),
                 key_concepts: vec!["arc".into(), "mutex".into(), "mpsc".into(), "threads".into()],
+            },
+            KnowledgeCard {
+                id: "chem_aldol".into(),
+                subject: "Chemistry".into(),
+                topic: "Aldol Condensation (NEET/JEE Organic)".into(),
+                prompt: "Which aldehydes/ketones undergo Aldol condensation, and what is the final product on heating?".into(),
+                answer: "Aldehydes or ketones containing at least one alpha-hydrogen react with dilute NaOH (293 K) to form beta-hydroxy aldehyde/ketone (Aldol), which dehydrates on warming to yield alpha,beta-unsaturated carbonyl compound.".into(),
+                key_concepts: vec!["aldol".into(), "alpha hydrogen".into(), "enolate".into(), "dilute naoh".into()],
+            },
+            KnowledgeCard {
+                id: "chem_cannizzaro".into(),
+                subject: "Chemistry".into(),
+                topic: "Cannizzaro Reaction (NEET/JEE Organic)".into(),
+                prompt: "Describe the condition and products of the Cannizzaro reaction.".into(),
+                answer: "Aldehydes lacking alpha-hydrogen (e.g. HCHO, C6H5CHO) heated with conc. NaOH/KOH (50%) undergo disproportionation into one molecule of alcohol (reduction) and one carboxylic acid salt (oxidation).".into(),
+                key_concepts: vec!["cannizzaro".into(), "no alpha hydrogen".into(), "conc naoh".into(), "disproportionation".into()],
+            },
+            KnowledgeCard {
+                id: "chem_hoffmann_bromamide".into(),
+                subject: "Chemistry".into(),
+                topic: "Hoffmann Bromamide Degradation".into(),
+                prompt: "What are the reagents and carbon-chain outcome in Hoffmann Bromamide degradation?".into(),
+                answer: "R-CONH2 + Br2 + 4 KOH -> R-NH2 + K2CO3 + 2 KBr + 2 H2O. Produces a primary amine with ONE carbon fewer than the parent amide (step-down reaction).".into(),
+                key_concepts: vec!["hoffmann".into(), "amide".into(), "primary amine".into(), "br2 koh".into()],
+            },
+            KnowledgeCard {
+                id: "chem_sandmeyer_gabriel".into(),
+                subject: "Chemistry".into(),
+                topic: "Sandmeyer & Gabriel Phthalimide Synthesis".into(),
+                prompt: "Compare Sandmeyer reaction and Gabriel Phthalimide synthesis.".into(),
+                answer: "Sandmeyer converts benzene diazonium chloride (ArN2+Cl-) with CuCl/HCl, CuBr/HBr, or CuCN/KCN into Ar-Cl/Br/CN. Gabriel Phthalimide prepares pure aliphatic primary amines (R-NH2) from phthalimide + KOH + R-X (aryl halides cannot react due to partial double-bond C-X character).".into(),
+                key_concepts: vec!["sandmeyer".into(), "gabriel".into(), "diazonium".into(), "phthalimide".into()],
+            },
+            KnowledgeCard {
+                id: "chem_friedel_kolbe".into(),
+                subject: "Chemistry".into(),
+                topic: "Kolbe Electrolysis & Friedel-Crafts".into(),
+                prompt: "Explain Kolbe's reaction (phenol) and Friedel-Crafts acylation.".into(),
+                answer: "Kolbe: Sodium phenoxide + CO2 (400 K, 4-7 atm) then H+ yields salicylic acid (2-hydroxybenzoic acid). Friedel-Crafts: Benzene + R-COCl + anhydrous AlCl3 yields aryl ketone (does not undergo poly-substitution or carbocation rearrangement unlike alkylation; fails on strongly deactivated rings like nitrobenzene or aniline).".into(),
+                key_concepts: vec!["kolbe".into(), "salicylic acid".into(), "friedel crafts".into(), "alcl3".into()],
+            },
+            KnowledgeCard {
+                id: "chem_cft_coordination".into(),
+                subject: "Chemistry".into(),
+                topic: "Crystal Field Theory (CFT) & Spectrochemical Series".into(),
+                prompt: "State ligand strength order, octahedral vs tetrahedral splitting, and high/low spin rule.".into(),
+                answer: "Spectrochemical order: I- < Br- < SCN- < Cl- < S2- < F- < OH- < C2O4^2- < H2O < NCS- < edta^4- < NH3 < en < CN- < CO. Relation: Delta_t = (4/9) * Delta_o. For d4-d7 octahedral: if Delta_o > pairing energy P (strong field CN-/CO/en), low-spin t2g pairing occurs (d2sp3 inner orbital); if Delta_o < P (weak field), high-spin sp3d2 outer orbital forms.".into(),
+                key_concepts: vec!["cft".into(), "crystal field".into(), "spectrochemical".into(), "coordination".into(), "hybridization".into()],
+            },
+            KnowledgeCard {
+                id: "chem_periodic_trends".into(),
+                subject: "Chemistry".into(),
+                topic: "Periodic Trends & Exceptions (NCERT Chemistry)".into(),
+                prompt: "List critical NCERT periodic exceptions for Ionization Enthalpy and Electron Gain Enthalpy.".into(),
+                answer: "IE1 anomalies: Be > B (penetrating 2s2 > 2p1) and N > O (stable half-filled 2p3). Electron gain enthalpy: Cl > F (3p has lower inter-electronic repulsion than compact 2p) and S > O; noble gases have positive ΔegH. Diagonal pairs: Li-Mg, Be-Al, B-Si due to similar polarizing power / ionic potential.".into(),
+                key_concepts: vec!["ionization enthalpy".into(), "electron affinity".into(), "periodic".into(), "ncert".into(), "exceptions".into()],
+            },
+            KnowledgeCard {
+                id: "bio_krebs_respiration".into(),
+                subject: "Biology".into(),
+                topic: "Glycolysis & Krebs Cycle Yield (NEET Biology)".into(),
+                prompt: "State cellular location and net ATP/NADH/FADH2 yield of Glycolysis and Krebs (TCA) cycle.".into(),
+                answer: "Glycolysis (EMP pathway) occurs in cytoplasm: 1 glucose -> 2 pyruvate + 2 ATP (net) + 2 NADH + H+. Link reaction (PDH in matrix) makes 2 NADH + 2 Acetyl-CoA. Two turns of Krebs cycle (mitochondrial matrix) per glucose produce 2 GTP/ATP + 6 NADH + 2 FADH2 + 4 CO2; complete aerobic oxidation yields 38 ATP (or 36 with shuttle).".into(),
+                key_concepts: vec!["krebs".into(), "glycolysis".into(), "atp".into(), "nadh".into(), "mitochondria".into()],
+            },
+            KnowledgeCard {
+                id: "bio_calvin_c3_c4".into(),
+                subject: "Biology".into(),
+                topic: "Calvin Cycle (C3) & Photorespiration (NEET Biology)".into(),
+                prompt: "Key enzyme, primary acceptor, and ATP/NADPH cost for 1 glucose in Calvin Cycle.".into(),
+                answer: "RuBisCO catalyzes carboxylation of 5C RuBP forming two 3-PGA (first stable product) in stroma. Synthesizing 1 glucose (6 turns) consumes 18 ATP and 12 NADPH. C4 plants avoid RuBisCO oxygenation/photorespiration via Kranz anatomy and spatial separation (mesophyll PEPcase -> bundle sheath RuBisCO), costing 30 ATP + 12 NADPH.".into(),
+                key_concepts: vec!["calvin".into(), "rubisco".into(), "kranz".into(), "photorespiration".into(), "c3".into()],
+            },
+            KnowledgeCard {
+                id: "bio_lac_operon_pcr".into(),
+                subject: "Biology".into(),
+                topic: "Lac Operon & PCR Steps (NEET Genetics/Biotech)".into(),
+                prompt: "Explain negative regulation of Lac Operon and the 3 thermal steps of PCR.".into(),
+                answer: "Lac operon (Jacob & Monod): z (beta-galactosidase), y (permease), a (transacetylase); inducer allolactose/lactose binds repressor protein from regulator i so RNA polymerase transcribes structural genes. PCR cycles: (1) Denaturation at 94 C, (2) Annealing of primers at 50-65 C, (3) Extension at 72 C using thermostable Taq polymerase (Thermus aquaticus).".into(),
+                key_concepts: vec!["lac operon".into(), "pcr".into(), "taq polymerase".into(), "genetics".into()],
+            },
+            KnowledgeCard {
+                id: "bio_cardiac_nephron".into(),
+                subject: "Biology".into(),
+                topic: "Cardiac Cycle & Nephron Filtration (NEET Human Physiology)".into(),
+                prompt: "Give NCERT values for Cardiac Cycle, Stroke Volume, GFR, and Nephron hormone actions.".into(),
+                answer: "Cardiac cycle = 0.8 s (72 bpm); Stroke Volume = 70 mL -> Cardiac Output = 5040 mL/min (~5 L/min). GFR = 125 mL/min (180 L/day, 99% reabsorbed). ADH/Vasopressin reabsorbs water from DCT/collecting duct; Aldosterone reabsorbs Na+ & water in DCT; ANF (atria) causes vasodilation checking RAAS.".into(),
+                key_concepts: vec!["cardiac".into(), "stroke volume".into(), "gfr".into(), "nephron".into(), "raas".into()],
+            },
+            KnowledgeCard {
+                id: "bio_hardy_weinberg".into(),
+                subject: "Biology".into(),
+                topic: "Hardy-Weinberg Equilibrium & Factors (NEET Evolution)".into(),
+                prompt: "State Hardy-Weinberg equation and 5 factors disturbing equilibrium.".into(),
+                answer: "p + q = 1 and p^2 + 2pq + q^2 = 1 (constant allele frequencies across generations). Disturbed by: (1) Gene migration / gene flow, (2) Genetic drift (founder effect), (3) Mutation, (4) Genetic recombination, (5) Natural selection (stabilizing, directional, disruptive).".into(),
+                key_concepts: vec!["hardy weinberg".into(), "allele frequency".into(), "evolution".into(), "genetic drift".into()],
             },
         ]
     }
@@ -995,23 +1103,30 @@ impl MemoryStore {
         out
     }
 
-    pub fn save_orb_position(&self, x: i32, y: i32) {
+    pub fn set_pref(&self, key: &str, val: &str) {
         let _ = self.conn.execute(
-            "INSERT INTO ui_prefs (pref_key, pref_val) VALUES ('orb_pos', ?1)
+            "INSERT INTO ui_prefs (pref_key, pref_val) VALUES (?1, ?2)
              ON CONFLICT(pref_key) DO UPDATE SET pref_val = excluded.pref_val",
-            params![format!("{},{}", x, y)],
+            params![key, val],
         );
     }
 
-    pub fn load_orb_position(&self) -> Option<(i32, i32)> {
-        let val: String = self
-            .conn
+    pub fn get_pref(&self, key: &str) -> Option<String> {
+        self.conn
             .query_row(
-                "SELECT pref_val FROM ui_prefs WHERE pref_key = 'orb_pos'",
-                [],
+                "SELECT pref_val FROM ui_prefs WHERE pref_key = ?1",
+                params![key],
                 |r| r.get(0),
             )
-            .ok()?;
+            .ok()
+    }
+
+    pub fn save_orb_position(&self, x: i32, y: i32) {
+        self.set_pref("orb_pos", &format!("{},{}", x, y));
+    }
+
+    pub fn load_orb_position(&self) -> Option<(i32, i32)> {
+        let val = self.get_pref("orb_pos")?;
         let (xs, ys) = val.split_once(',')?;
         Some((xs.parse().ok()?, ys.parse().ok()?))
     }

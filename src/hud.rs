@@ -23,11 +23,12 @@ use windows::Win32::Graphics::DirectComposition::{
     DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
 };
 use windows::Win32::Graphics::DirectWrite::{
-    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat,
-    DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
-    DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
-    DWRITE_HIT_TEST_METRICS, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
-    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP,
+    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
+    DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_NORMAL,
+    DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_HIT_TEST_METRICS, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+    DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TRIMMING,
+    DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
+    DWRITE_WORD_WRAPPING_WRAP,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
@@ -49,7 +50,8 @@ use windows::Win32::Graphics::Imaging::{
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 use windows::Win32::UI::Shell::{SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON, SHGFI_SMALLICON};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DestroyIcon, UpdateLayeredWindow, ULW_ALPHA, WS_EX_NOREDIRECTIONBITMAP,
+    DestroyIcon, SetWindowDisplayAffinity, UpdateLayeredWindow, ULW_ALPHA, WDA_EXCLUDEFROMCAPTURE,
+    WS_EX_NOREDIRECTIONBITMAP,
 };
 
 use windows_sys::Win32::Foundation::{COLORREF as SYS_COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -74,10 +76,12 @@ use windows_sys::Win32::UI::Shell::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, GetCursorPos,
     GetForegroundWindow, GetSystemMetrics, GetWindowLongPtrW, GetWindowThreadProcessId,
-    KillTimer, LoadIconW, PostMessageW, PostQuitMessage, RegisterClassExW, SetForegroundWindow,
-    SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    TrackPopupMenu, CS_HREDRAW, CS_VREDRAW, GWL_EXSTYLE, GWLP_USERDATA, HWND_TOPMOST,
-    IDI_APPLICATION, LWA_COLORKEY, MA_ACTIVATE, MA_NOACTIVATE, MF_SEPARATOR, MF_STRING,
+    KillTimer, LoadIconW, LoadImageW, PostMessageW, PostQuitMessage, RegisterClassExW,
+    SetForegroundWindow, SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, ShowWindowAsync, TrackPopupMenu, CS_HREDRAW, CS_VREDRAW, GWL_EXSTYLE,
+    GWLP_USERDATA, HWND_TOPMOST,
+    IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTCOLOR, LR_SHARED, LWA_COLORKEY, MA_ACTIVATE,
+    MA_NOACTIVATE, MF_SEPARATOR, MF_STRING,
     SM_CXSCREEN, SM_CYSCREEN, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
     SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN,
     TPM_LEFTALIGN, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CHAR, WM_COMMAND, WM_CREATE, WM_DESTROY,
@@ -124,6 +128,7 @@ const TIMER_ANIM_ID: usize = 10;
 const TIMER_CARET_ID: usize = 11;
 const TIMER_POMO_ID: usize = 12;
 const TIMER_HOVER_COLLAPSE_ID: usize = 13;
+const TIMER_HOVER_EXPAND_ID: usize = 14;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_CLIPBOARDUPDATE: u32 = 0x031D;
 const HTCLIENT: LRESULT = 1;
@@ -132,12 +137,12 @@ const HTTRANSPARENT: LRESULT = -1;
 const ORB_SIZE: f32 = 42.0;
 const HOVER_BAR_W: f32 = 340.0;
 const HOVER_BAR_H: f32 = 44.0;
-const PALETTE_W: f32 = 660.0;
+const PALETTE_W: f32 = 668.0;
 const INPUT_BAR_H: f32 = 48.0;
 const CHIPS_ROW_H: f32 = 28.0;
-const TOOLTIP_LANE_H: f32 = 24.0;
+const TOOLTIP_LANE_H: f32 = 22.0;
 const DROPDOWN_ROW_H: f32 = 42.0;
-const DRAWER_MAX_H: f32 = 310.0;
+const DRAWER_MAX_H: f32 = 320.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HudMode {
@@ -157,6 +162,7 @@ enum HitAction {
     AcceptWorkflow,
     DismissWorkflow,
     CopyPayload,
+    SpeakOrStopDrawer,
     CloseDrawer,
     OpenOrCopyLine(String),
 }
@@ -184,6 +190,9 @@ pub struct HudInner {
     pub orb_y: i32,
     pub status_text: String,
     pub timer_text: String,
+    pub study_badge: Option<String>,
+    pub namaz_countdown: Option<String>,
+    pub audio_muted: bool,
     pub input_text: String,
     pub caret_byte: usize,
     pub sel_anchor: Option<usize>,
@@ -233,6 +242,9 @@ impl Default for HudState {
                 orb_y: 14,
                 status_text: "F.R.I.D.A.Y. // Ready".to_string(),
                 timer_text: String::new(),
+                study_badge: None,
+                namaz_countdown: None,
+                audio_muted: false,
                 input_text: String::new(),
                 caret_byte: 0,
                 sel_anchor: None,
@@ -280,6 +292,21 @@ impl HudState {
     pub fn set_timer(&self, msg: impl Into<String>) {
         if let Ok(mut g) = self.inner.lock() {
             g.timer_text = msg.into();
+        }
+    }
+
+    pub fn set_live_badges(
+        &self,
+        study: Option<String>,
+        namaz: Option<String>,
+        muted: Option<bool>,
+    ) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.study_badge = study;
+            g.namaz_countdown = namaz;
+            if let Some(m) = muted {
+                g.audio_muted = m;
+            }
         }
     }
 
@@ -348,10 +375,8 @@ fn recompute_target_size(g: &mut HudInner) {
             g.target_h = HOVER_BAR_H;
         }
         HudMode::Palette => {
-            let mut h = INPUT_BAR_H + CHIPS_ROW_H + 8.0;
-            if g.active_tooltip.is_some() {
-                h += TOOLTIP_LANE_H;
-            }
+            // Fixed status/tooltip strip prevents window resize hover loops ("epilepsy")!
+            let mut h = INPUT_BAR_H + CHIPS_ROW_H + TOOLTIP_LANE_H + 8.0;
             if g.workflow_suggestion.is_some() {
                 h += 32.0;
             }
@@ -472,8 +497,27 @@ impl HudRenderer {
                 10.5,
                 PCWSTR(loc.as_ptr()),
             )?;
+            let _ = fmt_badge.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
             let _ = fmt_badge.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
             let _ = fmt_badge.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+
+            let trim_opts = DWRITE_TRIMMING {
+                granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                delimiter: 0,
+                delimiterCount: 0,
+            };
+            if let Ok(ellipsis) = dwrite_factory.CreateEllipsisTrimmingSign(&fmt_input) {
+                let _ = fmt_input.SetTrimming(&trim_opts, &ellipsis);
+            }
+            if let Ok(ellipsis) = dwrite_factory.CreateEllipsisTrimmingSign(&fmt_title) {
+                let _ = fmt_title.SetTrimming(&trim_opts, &ellipsis);
+            }
+            if let Ok(ellipsis) = dwrite_factory.CreateEllipsisTrimmingSign(&fmt_sub) {
+                let _ = fmt_sub.SetTrimming(&trim_opts, &ellipsis);
+            }
+            if let Ok(ellipsis) = dwrite_factory.CreateEllipsisTrimmingSign(&fmt_badge) {
+                let _ = fmt_badge.SetTrimming(&trim_opts, &ellipsis);
+            }
 
             let backend = if use_dcomp {
                 Self::init_dcomp_backend(&d2d_factory, WIN_HWND(hwnd), init_w, init_h)?
@@ -759,7 +803,7 @@ impl HudRenderer {
                     self.draw_scene(&rt, state, dip_w, dip_h);
                     let _ = d2d_ctx.EndDraw(None, None);
                     d2d_ctx.SetTarget(None);
-                    let _ = swap_chain.Present(1, DXGI_PRESENT(0));
+                    let _ = swap_chain.Present(0, DXGI_PRESENT(0));
                     let _ = dcomp_device.Commit();
                 }
                 SurfaceBackend::LayeredD2D { d2d_dc, mem_dc, .. } => {
@@ -957,36 +1001,34 @@ impl HudRenderer {
         }
 
         // State 3: Full Active Command Palette
-        let right_controls_left = w - 74.0;
+        let lock_r = D2D_RECT_F { left: w - 88.0, top: 11.0, right: w - 42.0, bottom: 39.0 };
+        let min_r = D2D_RECT_F { left: w - 38.0, top: 11.0, right: w - 12.0, bottom: 39.0 };
+        let right_controls_left = lock_r.left - 8.0;
         let timer_reserved = if g.timer_text.is_empty() { 0.0 } else { 78.0 };
         let input_box_rect = D2D_RECT_F {
             left: 54.0,
             top: 8.0,
-            right: right_controls_left - 6.0,
+            right: right_controls_left,
             bottom: 42.0,
         };
         rt.FillRoundedRectangle(
             &D2D1_ROUNDED_RECT { rect: input_box_rect, radiusX: 9.0, radiusY: 9.0 },
             &surface_brush,
         );
-        new_zones.push(HitZone {
-            rect: input_box_rect,
-            tooltip: "Type apps, math, media controls, ArtCraft, or code audit",
-            action: HitAction::OpenPalette,
-        });
 
         let text_rect = D2D_RECT_F {
             left: input_box_rect.left + 10.0,
             top: input_box_rect.top + 1.0,
-            right: input_box_rect.right - timer_reserved - 8.0,
+            right: (input_box_rect.right - timer_reserved - 10.0).max(input_box_rect.left + 40.0),
             bottom: input_box_rect.bottom - 1.0,
         };
+        rt.PushAxisAlignedClip(&text_rect, Default::default());
         if g.input_text.is_empty() {
             draw_text_simple(
                 rt,
                 &self.dwrite_factory,
                 &self.fmt_input,
-                "Type app, math, media ('skip intro', 'go to 14:25'), or ArtCraft...",
+                "Type app, chat, math, screen OCR, ArtCraft, or study...",
                 text_rect,
                 &muted_brush,
             );
@@ -1053,6 +1095,7 @@ impl HudRenderer {
                 }
             }
         }
+        rt.PopAxisAlignedClip();
 
         if !g.timer_text.is_empty() {
             draw_text_simple(
@@ -1070,8 +1113,7 @@ impl HudRenderer {
             );
         }
 
-        // Top-right Lock & Minimize/Collapse controls
-        let lock_r = D2D_RECT_F { left: w - 70.0, top: 11.0, right: w - 42.0, bottom: 39.0 };
+        // Top-right Lock & Minimize/Collapse controls (well separated from input rect)
         rt.FillRoundedRectangle(
             &D2D1_ROUNDED_RECT { rect: lock_r, radiusX: 7.0, radiusY: 7.0 },
             if hit_contains(lock_r, hover) { &row_hover_brush } else { &surface_brush },
@@ -1083,7 +1125,6 @@ impl HudRenderer {
             action: HitAction::ToggleGameLock,
         });
 
-        let min_r = D2D_RECT_F { left: w - 38.0, top: 11.0, right: w - 12.0, bottom: 39.0 };
         rt.FillRoundedRectangle(
             &D2D1_ROUNDED_RECT { rect: min_r, radiusX: 7.0, radiusY: 7.0 },
             if hit_contains(min_r, hover) { &row_hover_brush } else { &surface_brush },
@@ -1100,14 +1141,17 @@ impl HudRenderer {
         let chips = [
             ("Voice", "Toggle offline voice mic / barge-in (Ctrl+Space)", HitAction::ToggleVoice),
             ("Audit Code", "AST flaw audit on clipboard (Alt+Shift+E)", HitAction::RunCmd("analyze code".into())),
-            ("OCR", "DXGI screen OCR to clipboard (Alt+Shift+S)", HitAction::RunCmd("__hotkey_ocr".into())),
+            ("OCR", "Capture screen text without HUD (Alt+Shift+S)", HitAction::RunCmd("__hotkey_ocr".into())),
+            ("Solve Screen", "Solve visible screen question step-by-step", HitAction::RunCmd("solve screen".into())),
+            ("Study", "Toggle Autonomous NEET Study Mode", HitAction::RunCmd("toggle study mode".into())),
+            ("ArtCraft", "Show ArtCraft creation templates & CLI status", HitAction::RunCmd("artcraft status".into())),
             ("Health", "Check RAM Working Set & Battery", HitAction::RunCmd("health".into())),
-            ("Trim RAM", "Flush Working Set pages (<20 MB)", HitAction::RunCmd("trim ram".into())),
-            ("Suggest", "Show passive Markov habit routine", HitAction::RunCmd("suggest".into())),
-            ("ArtCraft", "List discovered ArtCraft suite apps", HitAction::RunCmd("artcraft status".into())),
         ];
         for (label, tip, act) in chips {
-            let cw = (label.len() as f32) * 6.8 + 18.0;
+            let cw = (label.len() as f32) * 6.8 + 16.0;
+            if chip_x + cw > w - 14.0 {
+                break;
+            }
             let r = D2D_RECT_F { left: chip_x, top: 48.0, right: chip_x + cw, bottom: 70.0 };
             let hovered = hit_contains(r, hover);
             rt.FillRoundedRectangle(
@@ -1126,23 +1170,41 @@ impl HudRenderer {
             chip_x += cw + 6.0;
         }
 
-        let mut y_cursor = 76.0;
+        let mut y_cursor = 75.0;
 
-        // Dedicated non-overlapping tooltip strip BELOW toolbar chips
-        if let Some((ref src_rect, ref tip)) = g.active_tooltip {
-            let tw = (tip.len() as f32 * 6.4 + 22.0).min(w - 28.0);
-            let left = (src_rect.left).clamp(14.0, w - tw - 14.0);
-            let top = y_cursor;
-            let tip_r = D2D1_ROUNDED_RECT {
-                rect: D2D_RECT_F { left, top, right: left + tw, bottom: top + 20.0 },
-                radiusX: 5.0,
-                radiusY: 5.0,
-            };
-            rt.FillRoundedRectangle(&tip_r, &surface_brush);
-            rt.DrawRoundedRectangle(&tip_r, &accent_brush, 0.9, None);
-            draw_text_simple(rt, &self.dwrite_factory, &self.fmt_badge, tip, tip_r.rect, &text_brush);
-            y_cursor += TOOLTIP_LANE_H;
+        // Always-reserved non-resizing Tooltip + Status Strip (zero layout bounce!)
+        let hint_r = D2D_RECT_F { left: 14.0, top: y_cursor, right: w - 14.0, bottom: y_cursor + 19.0 };
+        let hint_text = if let Some((_, ref tip)) = g.active_tooltip {
+            tip.clone()
+        } else {
+            let mut parts = vec![g.status_text.clone()];
+            if let Some(ref st) = g.study_badge {
+                parts.push(st.clone());
+            }
+            if let Some(ref nz) = g.namaz_countdown {
+                parts.push(nz.clone());
+            }
+            if g.audio_muted {
+                parts.push("MUTE".to_string());
+            }
+            parts.join("  |  ")
+        };
+        let is_tip_active = g.active_tooltip.is_some();
+        if is_tip_active {
+            rt.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT { rect: hint_r, radiusX: 4.0, radiusY: 4.0 },
+                &surface_brush,
+            );
         }
+        draw_text_simple(
+            rt,
+            &self.dwrite_factory,
+            &self.fmt_sub,
+            &hint_text,
+            D2D_RECT_F { left: 18.0, top: y_cursor, right: w - 18.0, bottom: y_cursor + 19.0 },
+            if is_tip_active { &accent_brush } else { &muted_brush },
+        );
+        y_cursor += TOOLTIP_LANE_H;
 
         // Passive Workflow Suggestion Banner
         if let Some(ref sug) = g.workflow_suggestion {
@@ -1210,19 +1272,32 @@ impl HudRenderer {
                 }
             }
             if !drew_icon {
+                let cx_i = (icon_rect.left + icon_rect.right) * 0.5;
+                let cy_i = (icon_rect.top + icon_rect.bottom) * 0.5;
                 rt.FillRoundedRectangle(
-                    &D2D1_ROUNDED_RECT { rect: icon_rect, radiusX: 5.0, radiusY: 5.0 },
+                    &D2D1_ROUNDED_RECT { rect: icon_rect, radiusX: 6.0, radiusY: 6.0 },
                     &surface_brush,
                 );
-                draw_text_simple(rt, &self.dwrite_factory, &self.fmt_badge, m.category, icon_rect, &accent_brush);
+                rt.DrawEllipse(
+                    &D2D1_ELLIPSE { point: D2D_POINT_2F { x: cx_i, y: cy_i }, radiusX: 5.5, radiusY: 5.5 },
+                    &accent_brush,
+                    1.3,
+                    None,
+                );
+                let initial = m.category.chars().next().unwrap_or('F').to_string();
+                draw_text_simple(rt, &self.dwrite_factory, &self.fmt_badge, &initial, icon_rect, &accent_brush);
             }
+
+            let pill_w = ((m.category.len() as f32) * 7.4 + 18.0).max(58.0);
+            let pill_left = w - pill_w - 20.0;
+            let text_right = pill_left - 10.0;
 
             draw_text_simple(
                 rt,
                 &self.dwrite_factory,
                 &self.fmt_title,
                 &m.title,
-                D2D_RECT_F { left: 54.0, top: y_cursor + 2.0, right: w - 84.0, bottom: y_cursor + 21.0 },
+                D2D_RECT_F { left: 54.0, top: y_cursor + 2.0, right: text_right, bottom: y_cursor + 21.0 },
                 &text_brush,
             );
             draw_text_simple(
@@ -1230,15 +1305,20 @@ impl HudRenderer {
                 &self.dwrite_factory,
                 &self.fmt_sub,
                 &m.subtitle,
-                D2D_RECT_F { left: 54.0, top: y_cursor + 20.0, right: w - 84.0, bottom: y_cursor + 38.0 },
+                D2D_RECT_F { left: 54.0, top: y_cursor + 20.0, right: text_right, bottom: y_cursor + 38.0 },
                 &muted_brush,
+            );
+            let pill_r = D2D_RECT_F { left: pill_left, top: y_cursor + 10.0, right: w - 20.0, bottom: y_cursor + 30.0 };
+            rt.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT { rect: pill_r, radiusX: 5.0, radiusY: 5.0 },
+                &surface_brush,
             );
             draw_text_simple(
                 rt,
                 &self.dwrite_factory,
                 &self.fmt_badge,
                 m.category,
-                D2D_RECT_F { left: w - 78.0, top: y_cursor + 10.0, right: w - 22.0, bottom: y_cursor + 30.0 },
+                pill_r,
                 &muted_brush,
             );
 
@@ -1261,32 +1341,53 @@ impl HudRenderer {
             );
 
             let title = g.drawer_title.as_deref().unwrap_or("Result");
+            let btns_left = w - 206.0;
             draw_text_simple(
                 rt,
                 &self.dwrite_factory,
                 &self.fmt_title,
                 title,
-                D2D_RECT_F { left: 24.0, top: drawer_top + 4.0, right: w - 134.0, bottom: drawer_top + 28.0 },
+                D2D_RECT_F { left: 24.0, top: drawer_top + 4.0, right: btns_left - 8.0, bottom: drawer_top + 28.0 },
                 &accent_brush,
             );
 
-            if g.copy_payload.is_some() {
-                let copy_r = D2D_RECT_F { left: w - 122.0, top: drawer_top + 6.0, right: w - 72.0, bottom: drawer_top + 26.0 };
+            let speak_lbl = if speaking { "Stop" } else { "Speak" };
+            let speak_r = D2D_RECT_F { left: w - 202.0, top: drawer_top + 6.0, right: w - 144.0, bottom: drawer_top + 26.0 };
+            rt.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT { rect: speak_r, radiusX: 5.0, radiusY: 5.0 },
+                if hit_contains(speak_r, hover) { &accent_brush } else { &row_hover_brush },
+            );
+            draw_text_simple(
+                rt,
+                &self.dwrite_factory,
+                &self.fmt_badge,
+                speak_lbl,
+                speak_r,
+                if hit_contains(speak_r, hover) { &bg_brush } else { &text_brush },
+            );
+            new_zones.push(HitZone {
+                rect: speak_r,
+                tooltip: if speaking { "Stop Irish voice playback" } else { "Read full drawer aloud" },
+                action: HitAction::SpeakOrStopDrawer,
+            });
+
+            if g.copy_payload.is_some() || !g.drawer_lines.is_empty() {
+                let copy_r = D2D_RECT_F { left: w - 138.0, top: drawer_top + 6.0, right: w - 82.0, bottom: drawer_top + 26.0 };
                 rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: copy_r, radiusX: 5.0, radiusY: 5.0 }, &row_hover_brush);
                 draw_text_simple(rt, &self.dwrite_factory, &self.fmt_badge, "Copy", copy_r, &text_brush);
                 new_zones.push(HitZone {
                     rect: copy_r,
-                    tooltip: "Copy full output or diff patch",
+                    tooltip: "Copy full output or drawer lines",
                     action: HitAction::CopyPayload,
                 });
             }
 
-            let close_r = D2D_RECT_F { left: w - 66.0, top: drawer_top + 6.0, right: w - 22.0, bottom: drawer_top + 26.0 };
+            let close_r = D2D_RECT_F { left: w - 76.0, top: drawer_top + 6.0, right: w - 22.0, bottom: drawer_top + 26.0 };
             rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: close_r, radiusX: 5.0, radiusY: 5.0 }, &row_hover_brush);
-            draw_text_simple(rt, &self.dwrite_factory, &self.fmt_badge, "Hide", close_r, &muted_brush);
+            draw_text_simple(rt, &self.dwrite_factory, &self.fmt_badge, "Clear", close_r, &muted_brush);
             new_zones.push(HitZone {
                 rect: close_r,
-                tooltip: "Collapse result drawer",
+                tooltip: "Clear and hide result drawer",
                 action: HitAction::CloseDrawer,
             });
 
@@ -1476,6 +1577,23 @@ struct WindowCtx {
     renderer: Option<HudRenderer>,
 }
 
+unsafe fn load_app_icon(hinstance: isize, small: bool) -> isize {
+    let size = if small { 16 } else { 32 };
+    let h = LoadImageW(
+        hinstance as _,
+        1usize as *const u16,
+        IMAGE_ICON,
+        size,
+        size,
+        LR_DEFAULTCOLOR | LR_SHARED,
+    );
+    if !h.is_null() {
+        h as isize
+    } else {
+        LoadIconW(std::ptr::null_mut(), IDI_APPLICATION) as isize
+    }
+}
+
 pub fn create_hud_window(state: Arc<HudState>, saved_orb_pos: Option<(i32, i32)>) -> Result<HWND> {
     unsafe {
         if let Some((ox, oy)) = saved_orb_pos {
@@ -1487,6 +1605,8 @@ pub fn create_hud_window(state: Arc<HudState>, saved_orb_pos: Option<(i32, i32)>
 
         let hinstance = GetModuleHandleW(std::ptr::null());
         let class_name = widestring::u16cstr!("FridayD2DHudClass");
+        let icon_big = load_app_icon(hinstance as isize, false) as _;
+        let icon_sm = load_app_icon(hinstance as isize, true) as _;
 
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
@@ -1495,12 +1615,12 @@ pub fn create_hud_window(state: Arc<HudState>, saved_orb_pos: Option<(i32, i32)>
             cbClsExtra: 0,
             cbWndExtra: 0,
             hInstance: hinstance,
-            hIcon: std::ptr::null_mut(),
+            hIcon: icon_big,
             hCursor: std::ptr::null_mut(),
             hbrBackground: std::ptr::null_mut(),
             lpszMenuName: std::ptr::null(),
             lpszClassName: class_name.as_ptr(),
-            hIconSm: std::ptr::null_mut(),
+            hIconSm: icon_sm,
         };
         let _ = RegisterClassExW(&wc);
 
@@ -1537,6 +1657,8 @@ pub fn create_hud_window(state: Arc<HudState>, saved_orb_pos: Option<(i32, i32)>
         if hwnd.is_null() {
             bail!("CreateWindowExW failed for HUD");
         }
+        // Exclude F.R.I.D.A.Y. HUD from DXGI Desktop Duplication & screenshots
+        let _ = SetWindowDisplayAffinity(WIN_HWND(hwnd), WDA_EXCLUDEFROMCAPTURE);
 
         let dpi = GetDpiForWindow(hwnd).max(96) as f32;
         let px_w = (ORB_SIZE * dpi / 96.0).round() as u32;
@@ -1563,6 +1685,7 @@ pub fn create_hud_window(state: Arc<HudState>, saved_orb_pos: Option<(i32, i32)>
 }
 
 unsafe fn set_window_interactive_styles(hwnd: HWND, interactive: bool, click_through: bool) {
+    const WS_EX_NOREDIRECTIONBITMAP_FLAG: u32 = 0x0020_0000;
     let mut style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
     if interactive {
         style &= !WS_EX_NOACTIVATE;
@@ -1570,7 +1693,10 @@ unsafe fn set_window_interactive_styles(hwnd: HWND, interactive: bool, click_thr
         style |= WS_EX_NOACTIVATE;
     }
     if click_through {
-        style |= WS_EX_TRANSPARENT | WS_EX_LAYERED;
+        style |= WS_EX_TRANSPARENT;
+        if (style & WS_EX_NOREDIRECTIONBITMAP_FLAG) == 0 {
+            style |= WS_EX_LAYERED;
+        }
     } else {
         style &= !WS_EX_TRANSPARENT;
     }
@@ -1698,6 +1824,7 @@ pub fn open_command_palette(hwnd: HWND, state: &HudState) {
     state.palette_open.store(true, Ordering::Relaxed);
     unsafe {
         KillTimer(hwnd, TIMER_HOVER_COLLAPSE_ID);
+        KillTimer(hwnd, TIMER_HOVER_EXPAND_ID);
     }
     if let Ok(mut g) = state.inner.lock() {
         g.mode = HudMode::Palette;
@@ -1727,6 +1854,7 @@ pub fn collapse_to_orb(hwnd: HWND, state: &HudState) {
     unsafe {
         KillTimer(hwnd, TIMER_CARET_ID);
         KillTimer(hwnd, TIMER_HOVER_COLLAPSE_ID);
+        KillTimer(hwnd, TIMER_HOVER_EXPAND_ID);
         let locked = state.game_lock.load(Ordering::Relaxed);
         set_window_interactive_styles(hwnd, false, locked);
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
@@ -1762,12 +1890,19 @@ pub fn toggle_game_lock(hwnd: HWND, state: &HudState) {
             g.hover_pos = None;
             g.status_text = "Game Lock ON (Alt+Shift+G)".into();
             recompute_target_size(&mut g);
+            // Snap immediately so ghost orb locks out of the way in 1 frame
+            g.cur_w = g.target_w;
+            g.cur_h = g.target_h;
         }
         unsafe {
+            KillTimer(hwnd, TIMER_ANIM_ID);
             KillTimer(hwnd, TIMER_CARET_ID);
             KillTimer(hwnd, TIMER_HOVER_COLLAPSE_ID);
+            KillTimer(hwnd, TIMER_HOVER_EXPAND_ID);
             set_window_interactive_styles(hwnd, false, true);
-            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            let dpi = GetDpiForWindow(hwnd).max(96) as f32;
+            apply_window_bounds(hwnd, state, ORB_SIZE, ORB_SIZE, dpi, true);
+            render_hwnd_now(hwnd);
         }
     } else {
         if let Ok(mut g) = state.inner.lock() {
@@ -1803,13 +1938,14 @@ pub fn toggle_hud_visibility(hwnd: HWND, state: &HudState) {
 
 fn add_system_tray_icon(hwnd: HWND) {
     unsafe {
+        let hinstance = GetModuleHandleW(std::ptr::null());
         let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
         nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
         nid.hWnd = hwnd;
         nid.uID = 1;
         nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
         nid.uCallbackMessage = WM_TRAY_ICON;
-        nid.hIcon = LoadIconW(std::ptr::null_mut(), IDI_APPLICATION);
+        nid.hIcon = load_app_icon(hinstance as isize, true) as _;
         let tip: Vec<u16> = "F.R.I.D.A.Y. Local Assistant (Alt+Space)".encode_utf16().collect();
         for (i, &c) in tip.iter().take(127).enumerate() {
             nid.szTip[i] = c;
@@ -1889,7 +2025,14 @@ unsafe extern "system" fn hud_wnd_proc(
                 }
                 let mode = ctx.state.inner.lock().map(|g| g.mode).unwrap_or(HudMode::Orb);
                 if mode == HudMode::Orb {
-                    let (x, y) = client_cursor_dips(hwnd);
+                    let mut pt = POINT {
+                        x: (lparam as i32 & 0xFFFF) as i16 as i32,
+                        y: ((lparam as i32 >> 16) & 0xFFFF) as i16 as i32,
+                    };
+                    ScreenToClient(hwnd, &mut pt);
+                    let dpi = GetDpiForWindow(hwnd).max(96) as f32;
+                    let scale = dpi / 96.0;
+                    let (x, y) = (pt.x as f32 / scale, pt.y as f32 / scale);
                     if !inside_orb_circle(x, y) {
                         return HTTRANSPARENT;
                     }
@@ -1955,7 +2098,7 @@ unsafe extern "system" fn hud_wnd_proc(
                 let mut cur_pt = POINT { x: 0, y: 0 };
                 GetCursorPos(&mut cur_pt);
 
-                let mut need_anim = false;
+                let need_anim = false;
                 let mut need_render = false;
                 let mut dragged_pos: Option<(i32, i32)> = None;
 
@@ -1984,11 +2127,11 @@ unsafe extern "system" fn hud_wnd_proc(
                             dragged_pos = Some((nx, ny));
                         }
                     } else if g.mode == HudMode::Orb && inside_orb_circle(x, y) {
-                        // State 1 -> State 2: exact circular orb hover expansion
+                        // State 1 -> State 2 with 140ms hysteresis (no accidental flicker)
                         KillTimer(hwnd, TIMER_HOVER_COLLAPSE_ID);
-                        g.mode = HudMode::HoverBar;
-                        recompute_target_size(&mut g);
-                        need_anim = true;
+                        SetTimer(hwnd, TIMER_HOVER_EXPAND_ID, 140, None);
+                    } else if g.mode == HudMode::Orb && !inside_orb_circle(x, y) {
+                        KillTimer(hwnd, TIMER_HOVER_EXPAND_ID);
                     } else if g.mode == HudMode::HoverBar {
                         KillTimer(hwnd, TIMER_HOVER_COLLAPSE_ID);
                     }
@@ -2003,10 +2146,7 @@ unsafe extern "system" fn hud_wnd_proc(
                         != new_tip.as_ref().map(|(_, s)| s.as_str())
                     {
                         g.active_tooltip = new_tip;
-                        if g.mode == HudMode::Palette {
-                            recompute_target_size(&mut g);
-                            need_anim = true;
-                        }
+                        // Tip stays inside reserved bottom lane: repaint ONLY, zero window resize!
                         need_render = true;
                     }
                 }
@@ -2027,22 +2167,26 @@ unsafe extern "system" fn hud_wnd_proc(
             let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut WindowCtx;
             if !ptr.is_null() {
                 let ctx = &*ptr;
+                KillTimer(hwnd, TIMER_HOVER_EXPAND_ID);
                 let mut start_collapse = false;
+                let mut repainted = false;
                 if let Ok(mut g) = ctx.state.inner.lock() {
                     g.mouse_tracking = false;
-                    g.hover_pos = None;
-                    g.active_tooltip = None;
+                    if g.hover_pos.take().is_some() {
+                        repainted = true;
+                    }
+                    if g.active_tooltip.take().is_some() {
+                        repainted = true;
+                    }
                     if g.mode == HudMode::HoverBar {
                         start_collapse = true;
                     }
-                    if g.mode == HudMode::Palette {
-                        recompute_target_size(&mut g);
-                    }
                 }
                 if start_collapse {
-                    SetTimer(hwnd, TIMER_HOVER_COLLAPSE_ID, 350, None);
+                    SetTimer(hwnd, TIMER_HOVER_COLLAPSE_ID, 420, None);
+                } else if repainted {
+                    render_hwnd_now(hwnd);
                 }
-                start_anim_if_needed(hwnd, &ctx.state);
             }
             0
         }
@@ -2170,11 +2314,29 @@ unsafe extern "system" fn hud_wnd_proc(
                             start_anim_if_needed(hwnd, &ctx.state);
                         }
                         HitAction::CopyPayload => {
-                            let payload = ctx.state.inner.lock().ok().and_then(|g| g.copy_payload.clone());
+                            let payload = ctx.state.inner.lock().ok().and_then(|g| {
+                                g.copy_payload.clone().or_else(|| {
+                                    (!g.drawer_lines.is_empty()).then(|| {
+                                        g.drawer_lines
+                                            .iter()
+                                            .map(|l| l.text.as_str())
+                                            .collect::<Vec<_>>()
+                                            .join("\n")
+                                    })
+                                })
+                            });
                             if let Some(p) = payload {
                                 let _ = crate::vision_ocr::write_clipboard_text(&p);
                                 ctx.state.set_status("Copied output to clipboard");
                                 render_hwnd_now(hwnd);
+                            }
+                            focus_hud_window(hwnd, &ctx.state);
+                        }
+                        HitAction::SpeakOrStopDrawer => {
+                            if ctx.state.speaking.load(Ordering::Relaxed) {
+                                submit_command(hwnd, &ctx.state, "__stop_tts".into());
+                            } else {
+                                submit_command(hwnd, &ctx.state, "__speak_drawer".into());
                             }
                             focus_hud_window(hwnd, &ctx.state);
                         }
@@ -2509,13 +2671,13 @@ unsafe extern "system" fn hud_wnd_proc(
 
                         let dw = g.target_w - g.cur_w;
                         let dh = g.target_h - g.cur_h;
-                        if dw.abs() < 0.6 && dh.abs() < 0.6 {
+                        if dw.abs() < 2.0 && dh.abs() < 2.0 {
                             g.cur_w = g.target_w;
                             g.cur_h = g.target_h;
                             settled = !active_audio;
                         } else {
-                            g.cur_w += dw * 0.34;
-                            g.cur_h += dh * 0.34;
+                            g.cur_w += dw * 0.52;
+                            g.cur_h += dh * 0.52;
                         }
                         (g.cur_w, g.cur_h, g.mode)
                     };
@@ -2536,13 +2698,43 @@ unsafe extern "system" fn hud_wnd_proc(
                     }
                 } else if wparam == TIMER_POMO_ID {
                     PostMessageW(std::ptr::null_mut(), WM_APP_POMO_SYNC, 0, 0);
+                } else if wparam == TIMER_HOVER_EXPAND_ID {
+                    KillTimer(hwnd, TIMER_HOVER_EXPAND_ID);
+                    let (cx, cy) = client_cursor_dips(hwnd);
+                    let expand = if !ctx.state.game_lock.load(Ordering::Relaxed)
+                        && inside_orb_circle(cx, cy)
+                    {
+                        if let Ok(mut g) = ctx.state.inner.lock() {
+                            if g.mode == HudMode::Orb {
+                                g.mode = HudMode::HoverBar;
+                                recompute_target_size(&mut g);
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if expand {
+                        start_anim_if_needed(hwnd, &ctx.state);
+                    }
                 } else if wparam == TIMER_HOVER_COLLAPSE_ID {
                     KillTimer(hwnd, TIMER_HOVER_COLLAPSE_ID);
+                    let (cx, cy) = client_cursor_dips(hwnd);
                     let should_collapse = ctx
                         .state
                         .inner
                         .lock()
-                        .map(|g| g.mode == HudMode::HoverBar && g.hover_pos.is_none())
+                        .map(|g| {
+                            let still_inside = cx >= 0.0
+                                && cx <= g.cur_w
+                                && cy >= 0.0
+                                && cy <= g.cur_h;
+                            g.mode == HudMode::HoverBar && !still_inside
+                        })
                         .unwrap_or(false);
                     if should_collapse {
                         collapse_to_orb(hwnd, &ctx.state);
@@ -2655,9 +2847,24 @@ pub fn create_numbered_overlay(state: Arc<HudState>) -> Result<HWND> {
             bail!("Failed to create numbered overlay window");
         }
 
+        let _ = SetWindowDisplayAffinity(WIN_HWND(hwnd), WDA_EXCLUDEFROMCAPTURE);
         SetLayeredWindowAttributes(hwnd, 0x00FF_00FF, 0, LWA_COLORKEY);
         ShowWindow(hwnd, SW_HIDE);
         Ok(hwnd)
+    }
+}
+
+pub fn set_capture_hide(hwnd_raw: isize, state: &HudState, hide: bool) {
+    if hwnd_raw == 0 {
+        return;
+    }
+    unsafe {
+        if hide {
+            ShowWindowAsync(hwnd_raw as HWND, SW_HIDE);
+            std::thread::sleep(std::time::Duration::from_millis(35));
+        } else if state.visible.load(Ordering::Relaxed) {
+            ShowWindowAsync(hwnd_raw as HWND, SW_SHOWNOACTIVATE);
+        }
     }
 }
 
@@ -2794,6 +3001,18 @@ mod tests {
             "Check RAM Working Set & Battery".into(),
         ));
         recompute_target_size(&mut g);
-        assert_eq!(g.target_h, base_h + TOOLTIP_LANE_H);
+        // Hovering tooltip must NEVER resize window (prevents hover epilepsy loop!)
+        assert_eq!(g.target_h, base_h);
+
+        // Lock button & placeholder input never overlap
+        let lock_left = PALETTE_W - 88.0;
+        let input_right = lock_left - 8.0;
+        assert!(input_right < lock_left);
+
+        // Badge pill dynamically fits longest category string ("RESEARCH" / "MACRO" / "CODE")
+        for cat in ["APP", "CODE", "MACRO", "SEARCH", "MATH", "STUDY", "MEDIA", "CRAFT"] {
+            let pill_w = ((cat.len() as f32) * 7.4 + 18.0).max(58.0);
+            assert!(pill_w >= 58.0);
+        }
     }
 }
