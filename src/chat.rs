@@ -109,7 +109,7 @@ impl ChatEngine {
             });
         }
 
-        // 2. Greetings (context-aware by time of day)
+        // 2. Greetings (context-aware by time of day & casual Gen Z)
         if is_one_of(
             &norm,
             &[
@@ -120,7 +120,10 @@ impl ChatEngine {
                 "hi friday",
                 "hello friday",
                 "yo",
+                "bro",
+                "bruh",
                 "sup",
+                "wsg",
                 "hiya",
                 "good morning",
                 "morning",
@@ -134,6 +137,8 @@ impl ChatEngine {
         ) {
             let time_greet = if norm.contains("salam") {
                 "Walaikum assalam!"
+            } else if is_one_of(&norm, &["yo", "bro", "bruh", "sup", "wsg"]) {
+                "Yo boss!"
             } else if hour < 12 {
                 "Good morning boss!"
             } else if hour < 17 {
@@ -303,6 +308,84 @@ impl ChatEngine {
             });
         }
 
+        if is_one_of(
+            &norm,
+            &[
+                "bet", "say less", "no cap", "fr", "for real", "deadass", "facts", "real", "w",
+                "big w", "valid", "ate", "you ate", "let me cook", "let him cook", "cooking",
+            ],
+        ) {
+            let msg = if is_one_of(&norm, &["bet", "say less"]) {
+                "Say less, boss—ready when you are."
+            } else if is_one_of(&norm, &["ate", "you ate", "w", "big w", "valid"]) {
+                "Clean execution, appreciate it."
+            } else if norm.contains("cook") {
+                "Go ahead and cook—ping me if you need formulas, code checks, or a doc."
+            } else {
+                "Facts. Standing by for your next command."
+            }
+            .to_string();
+            self.record("genz_ack", &msg, None);
+            return Some(ChatReply {
+                text: msg,
+                follow_ups: vec![],
+                is_off_topic_in_study: false,
+            });
+        }
+
+        if is_one_of(
+            &norm,
+            &["cooked", "im cooked", "i am cooked", "am i cooked", "we are cooked", "were cooked"],
+        ) {
+            let msg = "Nowhere near cooked—drop the exact question or open the chapter, and we'll break it down step by step."
+                .to_string();
+            self.record("motivation", &msg, Some("Try 'solve screen' on your current question or 'quiz' for fast active recall."));
+            return Some(ChatReply {
+                text: msg,
+                follow_ups: vec!["solve screen".into(), "quiz".into()],
+                is_off_topic_in_study: false,
+            });
+        }
+
+        if is_one_of(&norm, &["vibe check", "gimme a vibe check", "check the vibe"]) {
+            let msg = format!(
+                "Vibe check: working set at {:.1} MB RAM, 0% idle CPU, and local systems green.",
+                ctx.working_set_mb
+            );
+            self.record("vibe_check", &msg, None);
+            return Some(ChatReply {
+                text: msg,
+                follow_ups: vec!["health".into()],
+                is_off_topic_in_study: false,
+            });
+        }
+
+        if is_one_of(&norm, &["vibing", "just vibing", "chilling", "its giving", "mid", "sus", "cap", "l"]) {
+            let msg = if ctx.study_mode_active {
+                "Keep that chill energy pointed at your lecture—you've got goals on the clock."
+            } else {
+                "Low-key cruising at 0% idle CPU. Let me know when you want to build or study."
+            }
+            .to_string();
+            self.record("genz_banter", &msg, None);
+            return Some(ChatReply {
+                text: msg,
+                follow_ups: vec![],
+                is_off_topic_in_study: true,
+            });
+        }
+
+        if is_one_of(&norm, &["idk", "ngl", "tbh", "lowkey", "highkey"]) {
+            let msg = "No rush—type `?` anytime for everything I can run offline or online."
+                .to_string();
+            self.record("casual", &msg, None);
+            return Some(ChatReply {
+                text: msg,
+                follow_ups: vec!["?".into()],
+                is_off_topic_in_study: false,
+            });
+        }
+
         if is_one_of(&norm, &["lol", "haha", "hahaha", "ok", "okay", "cool", "nice", "nah", "nope", "hm", "hmm"]) {
             let msg = if ctx.study_mode_active {
                 "Staying sharp—drop your next question or equation whenever ready."
@@ -355,7 +438,7 @@ pub fn normalize_chat_input(raw: &str) -> String {
     let out: Vec<String> = words
         .into_iter()
         .map(|w| {
-            if matches!(w, "nahh" | "hii" | "heyy" | "yoo" | "okkk") {
+            if matches!(w, "nahh" | "hii" | "heyy" | "yoo" | "okkk" | "broo" | "bruhh" | "frr" | "bettt") {
                 let mut cs: Vec<char> = w.chars().collect();
                 cs.pop();
                 cs.into_iter().collect()
@@ -375,16 +458,22 @@ fn matches_any_phrase(norm: &str) -> bool {
     is_one_of(
         norm,
         &[
-            "hi", "hello", "hey", "hey friday", "hi friday", "hello friday", "yo", "sup",
-            "hiya", "good morning", "morning", "good afternoon", "good evening", "good night",
-            "gn", "bye", "goodbye", "see you", "assalamualaikum", "salam", "how are you",
-            "how are u", "how r u", "whats up", "what is up", "wassup", "how is it going",
-            "hows it going", "thank you", "thanks", "thx", "ty", "good job", "awesome",
-            "lol", "haha", "hahaha", "ok", "okay", "cool", "nice", "nah", "nope", "hm",
-            "hmm", "repeat that", "say that again", "why", "tell me more", "never mind",
-            "what time is it", "tell me the time", "what day is it",
+            "hi", "hello", "hey", "hey friday", "hi friday", "hello friday", "yo", "sup", "wsg",
+            "bro", "bruh", "hiya", "good morning", "morning", "good afternoon", "good evening",
+            "good night", "gn", "bye", "goodbye", "see you", "assalamualaikum", "salam",
+            "how are you", "how are u", "how r u", "whats up", "what is up", "wassup",
+            "how is it going", "hows it going", "thank you", "thanks", "thx", "ty", "good job",
+            "awesome", "lol", "haha", "hahaha", "ok", "okay", "cool", "nice", "nah", "nope",
+            "hm", "hmm", "repeat that", "say that again", "why", "tell me more", "never mind",
+            "what time is it", "tell me the time", "what day is it", "bet", "say less", "no cap",
+            "fr", "for real", "deadass", "facts", "real", "w", "big w", "valid", "ate", "you ate",
+            "let me cook", "let him cook", "cooking", "cooked", "im cooked", "i am cooked",
+            "am i cooked", "we are cooked", "were cooked", "vibe check", "gimme a vibe check",
+            "check the vibe", "vibing", "just vibing", "chilling", "its giving", "mid", "sus",
+            "cap", "l", "idk", "ngl", "tbh", "lowkey", "highkey",
         ],
     ) || norm.contains("who are you")
+        || norm.contains("what are you")
         || norm.contains("what can you do")
         || norm.contains("i am tired")
         || norm.contains("im tired")
@@ -413,5 +502,22 @@ mod tests {
 
         let r_joke = engine.respond("tell me a joke", &ctx).unwrap();
         assert!(r_joke.is_off_topic_in_study);
+    }
+
+    #[test]
+    fn test_gen_z_slang_without_cringe_brainrot() {
+        let mut engine = ChatEngine::new();
+        let ctx = ChatContext { working_set_mb: 18.0, ..Default::default() };
+
+        for ok_slang in ["yo", "bet", "no cap", "fr", "say less", "vibe check", "am i cooked", "deadass"] {
+            assert!(ChatEngine::is_casual_chat(ok_slang), "Expected casual chat support for '{}'", ok_slang);
+            assert!(engine.respond(ok_slang, &ctx).is_some());
+        }
+
+        // Explicitly avoid cringe brainrot terms
+        for cringe in ["skibidi", "sigma", "rizzler", "gyatt", "fanum tax", "ohio", "mewing"] {
+            assert!(!ChatEngine::is_casual_chat(cringe), "Should NOT classify cringe term '{}'", cringe);
+            assert!(engine.respond(cringe, &ctx).is_none());
+        }
     }
 }

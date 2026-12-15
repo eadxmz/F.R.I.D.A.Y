@@ -4,11 +4,12 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
-use crate::artcraft::ArtCraftSuite;
+use crate::artcraft::{ArtCraftSuite, CraftKind};
 use crate::chat::{ChatContext, ChatEngine};
 use crate::coach::{MemoryStore, PomodoroEngine, WorkflowSuggestion, ZstdKnowledgeVault};
 use crate::code_assist;
-use crate::fast_search::FastFileIndex;
+use crate::doc_gen;
+use crate::fast_search::{self, FastFileIndex};
 use crate::gui_auto;
 use crate::hud::HudState;
 use crate::image_intel;
@@ -229,6 +230,150 @@ impl AssistantCore {
                 }],
             ));
         }
+        if let Some(raw_p) = cmd.strip_prefix("__open_path:") {
+            let p = Path::new(raw_p.trim());
+            if CraftKind::from_file_ext(p).is_some() {
+                if let Ok(msg) = self.artcraft.open_file_in_app(None, Some(raw_p.trim())) {
+                    return Ok(CommandOutcome::simple(msg));
+                }
+            }
+            let msg = self.launcher.launch(raw_p.trim(), Some(&self.memory))?;
+            return Ok(CommandOutcome::simple(msg));
+        }
+        if let Some(dir_p) = cmd.strip_prefix("__open_folder:") {
+            let _ = std::fs::create_dir_all(dir_p.trim());
+            let _ = std::process::Command::new("explorer.exe")
+                .arg(dir_p.trim())
+                .spawn();
+            return Ok(CommandOutcome::simple(format!("Opened folder {}", dir_p.trim())));
+        }
+        if cmd == "__open_exports_folder" {
+            let dir = doc_gen::exports_root_dir(&self.paths);
+            let _ = std::fs::create_dir_all(&dir);
+            let _ = std::process::Command::new("explorer.exe")
+                .arg(&dir)
+                .spawn();
+            return Ok(CommandOutcome::simple(format!(
+                "Opened exports folder {}",
+                dir.display()
+            )));
+        }
+        if cmd == "__toggle_tts_mute" {
+            if let Some(ref engine) = self.tts {
+                let next = !engine.is_muted();
+                engine.set_muted(next);
+                self.hud_state.set_live_badges(
+                    self.study.badge_text(),
+                    self.study.namaz_countdown_text(),
+                    Some(next),
+                );
+                return Ok(CommandOutcome::simple(if next {
+                    "Voice TTS muted."
+                } else {
+                    "Voice TTS unmuted."
+                }));
+            }
+            return Ok(CommandOutcome::simple("TTS engine unavailable."));
+        }
+        if cmd == "__inspect_clipboard" {
+            let clip = vision_ocr::read_clipboard_text().unwrap_or_default();
+            let t = clip.trim();
+            if t.is_empty() {
+                return Ok(CommandOutcome::simple("Clipboard is empty."));
+            }
+            if let Some(res) = solver::try_solve(t) {
+                return Ok(CommandOutcome {
+                    status_line: format!("Clipboard Math: {}", res.summary),
+                    spoken_text: Some(res.summary.clone()),
+                    drawer_title: Some("Clipboard Math / STEM Solver".into()),
+                    drawer_lines: res
+                        .steps
+                        .into_iter()
+                        .map(|s| DrawerLine { tag: "STEP".into(), text: s, action_cmd: None })
+                        .collect(),
+                    copy_payload: Some(res.answer),
+                    workflow_suggestion: None,
+                });
+            }
+            if vision_ocr::diagnose_offline_traceback(t).is_some()
+                || t.contains("fn ")
+                || t.contains("def ")
+                || t.contains("class ")
+                || (t.contains('{') && t.contains('}'))
+            {
+                return self.execute_intent(Intent::AnalyzeCode { target: None }, on_video_progress);
+            }
+            let preview: String = t.chars().take(120).collect();
+            return Ok(CommandOutcome::with_drawer(
+                "Clipboard Actions",
+                format!("Clipboard ({} chars): {}", t.len(), preview),
+                vec![
+                    DrawerLine {
+                        tag: "ACT".into(),
+                        text: "Solve / Analyze Clipboard as STEM Question".into(),
+                        action_cmd: Some(format!("solve {}", preview)),
+                    },
+                    DrawerLine {
+                        tag: "ACT".into(),
+                        text: "Research Clipboard Topic Privately".into(),
+                        action_cmd: Some(format!("private search {}", preview)),
+                    },
+                    DrawerLine {
+                        tag: "ACT".into(),
+                        text: "Ask Google AI Mode (udm=50) about Clipboard".into(),
+                        action_cmd: Some(format!("ask ai mode {}", preview)),
+                    },
+                ],
+            ));
+        }
+        if cmd == "__read_ai_mode_answer" {
+            let rep = vision_ocr::read_screen_multilayer(
+                self.hud_hwnd_raw,
+                Some(&self.hud_state),
+                false,
+            )?;
+            let mut answer_lines: Vec<String> = rep
+                .combined_text
+                .lines()
+                .map(str::trim)
+                .filter(|l| {
+                    let ll = l.to_lowercase();
+                    l.len() >= 14
+                        && !ll.starts_with("skip to main")
+                        && !ll.starts_with("accessibility links")
+                        && !ll.starts_with("sign in")
+                        && !ll.starts_with("all images videos")
+                        && !ll.starts_with("ai overview")
+                        && !ll.contains("http://")
+                        && !ll.contains("https://")
+                })
+                .take(18)
+                .map(str::to_string)
+                .collect();
+            if answer_lines.is_empty() {
+                answer_lines = rep
+                    .combined_text
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .take(14)
+                    .map(str::to_string)
+                    .collect();
+            }
+            let full_ans = answer_lines.join(" ");
+            let lines: Vec<DrawerLine> = answer_lines
+                .into_iter()
+                .map(|l| DrawerLine { tag: "AI".into(), text: l, action_cmd: None })
+                .collect();
+            return Ok(CommandOutcome {
+                status_line: "Extracted Google AI Mode response to drawer.".into(),
+                spoken_text: (!full_ans.is_empty()).then_some(full_ans.clone()),
+                drawer_title: Some("Google AI Mode Answer (Screen Read)".into()),
+                drawer_lines: lines,
+                copy_payload: Some(full_ans),
+                workflow_suggestion: None,
+            });
+        }
 
         // Exact learned macro
         if let Some(sequence) = self.memory.lookup_exact_macro(&lower) {
@@ -396,17 +541,47 @@ impl AssistantCore {
                     workflow_suggestion: sug,
                 })
             }
+            Intent::CheatSheet => {
+                let lines = vec![
+                    DrawerLine { tag: "DOC".into(), text: "create formatted word doc about <topic>  -> Researched .docx in WordCraft".into(), action_cmd: Some("create formatted word doc about the values of log".into()) },
+                    DrawerLine { tag: "PPT".into(), text: "make a presentation on <topic>         -> Visual 16:9 .pptx in DeckCraft".into(), action_cmd: Some("make a presentation on photosynthesis".into()) },
+                    DrawerLine { tag: "XLS".into(), text: "create a spreadsheet on <topic>        -> Formula-backed .xlsx in GridCraft".into(), action_cmd: Some("create a spreadsheet on the values of log".into()) },
+                    DrawerLine { tag: "FIND".into(), text: "find <word|excel|pdf> <query>          -> Millisecond whole-PC file search".into(), action_cmd: Some("find pdf ".into()) },
+                    DrawerLine { tag: "TEXT".into(), text: "find inside <keyword>                  -> Full-text search inside docx/xlsx/pptx/pdf".into(), action_cmd: None },
+                    DrawerLine { tag: "STEM".into(), text: "solve <expr/eq> | solve screen         -> Tier-1 Local -> Tier-2 Web -> Tier-3 AI Mode".into(), action_cmd: Some("solve screen".into()) },
+                    DrawerLine { tag: "AI".into(), text: "ask ai mode <question> | <q> --ai      -> Launch Google AI Mode (udm=50) + Study whitelisted".into(), action_cmd: None },
+                    DrawerLine { tag: "STDY".into(), text: "enable study mode | study stats | namaz times | emergency unlock".into(), action_cmd: Some("study stats".into()) },
+                    DrawerLine { tag: "VOIC".into(), text: "voice status | voice test | setup voice | Ctrl+Space PTT".into(), action_cmd: Some("voice status".into()) },
+                    DrawerLine { tag: "LOCK".into(), text: "game mode (Alt+Shift+G) | tray click menu | trim ram | health".into(), action_cmd: Some("health".into()) },
+                ];
+                Ok(CommandOutcome {
+                    status_line: "Interactive Command Reference (? / help)".into(),
+                    spoken_text: Some("Showing F.R.I.D.A.Y. interactive command cheat sheet.".into()),
+                    drawer_title: Some("F.R.I.D.A.Y. Interactive Cheat-Sheet (Pure Local Rust)".into()),
+                    drawer_lines: lines,
+                    copy_payload: None,
+                    workflow_suggestion: None,
+                })
+            }
             Intent::ArtCraft { command } => {
-                let (summary, lines_raw) =
-                    self.artcraft
-                        .handle_command(&command, &self.fast_index, &self.paths)?;
-                let lines = lines_raw
+                let (summary, lines_raw, artifact_path) = self.artcraft.handle_command(
+                    &command,
+                    &self.fast_index,
+                    Some(&self.vault),
+                    &self.paths,
+                    on_video_progress,
+                )?;
+                let mut lines: Vec<DrawerLine> = lines_raw
                     .into_iter()
                     .map(|t| {
                         let tag = if t.starts_with("Try:") {
                             "TIP"
-                        } else if t.starts_with("Path:") || t.starts_with("Project:") || t.starts_with("Opened:") {
+                        } else if t.starts_with("Context:") {
+                            "CTX"
+                        } else if t.starts_with("Saved:") || t.starts_with("Path:") || t.starts_with("Project:") || t.starts_with("Opened:") {
                             "PATH"
+                        } else if t.starts_with("Sections:") {
+                            "INFO"
                         } else {
                             "CRAFT"
                         };
@@ -417,14 +592,34 @@ impl AssistantCore {
                         }
                     })
                     .collect();
+                let mut copy_path = None;
+                if let Some(ref art_p) = artifact_path {
+                    let ps = art_p.to_string_lossy().into_owned();
+                    copy_path = Some(ps.clone());
+                    lines.push(DrawerLine {
+                        tag: "ACT".into(),
+                        text: format!("Open Generated File ({})", art_p.file_name().unwrap_or_default().to_string_lossy()),
+                        action_cmd: Some(format!("__open_path:{}", ps)),
+                    });
+                    if let Some(parent) = art_p.parent() {
+                        lines.push(DrawerLine {
+                            tag: "ACT".into(),
+                            text: format!("Open Containing Folder ({})", parent.display()),
+                            action_cmd: Some(format!("__open_folder:{}", parent.display())),
+                        });
+                    }
+                }
                 Ok(CommandOutcome {
                     status_line: summary.clone(),
                     spoken_text: Some(summary),
-                    drawer_title: Some("ArtCraft Suite Orchestration".into()),
+                    drawer_title: Some("ArtCraft Suite & Research Doc Engine".into()),
                     drawer_lines: lines,
-                    copy_payload: None,
+                    copy_payload: copy_path,
                     workflow_suggestion: None,
                 })
+            }
+            Intent::AskAiMode { query } => {
+                self.escalate_to_google_ai_mode(&query)
             }
             Intent::MediaControl { action } => {
                 let msg = media_ctrl::execute_media_action(action)?;
@@ -484,33 +679,46 @@ impl AssistantCore {
                     });
                 }
 
-                // Fallback cleanly to Zero-History Private Research for conceptual screen questions
+                // Tier 2 -> Tier 3 fallback: Private Research first, then Google AI Mode (udm=50)
                 let query = solver::extract_question_search_query(&rep.combined_text);
-                let search = private_search::search_ephemeral(&query, self.searxng_url.as_deref())?;
-                let mut lines: Vec<DrawerLine> = search
-                    .key_points
-                    .iter()
-                    .map(|p| DrawerLine {
-                        tag: "SOL".into(),
-                        text: p.clone(),
-                        action_cmd: None,
-                    })
-                    .collect();
-                for hit in &search.hits {
-                    lines.push(DrawerLine {
-                        tag: "LINK".into(),
-                        text: format!("{} — {}", hit.title, hit.url),
-                        action_cmd: Some(hit.url.clone()),
-                    });
+                if let Ok(search) =
+                    private_search::search_ephemeral(&query, self.searxng_url.as_deref())
+                {
+                    if !search.hits.is_empty() && search.summary.trim().len() >= 45 {
+                        let mut lines: Vec<DrawerLine> = search
+                            .key_points
+                            .iter()
+                            .map(|p| DrawerLine {
+                                tag: "SOL".into(),
+                                text: p.clone(),
+                                action_cmd: None,
+                            })
+                            .collect();
+                        for hit in &search.hits {
+                            lines.push(DrawerLine {
+                                tag: "LINK".into(),
+                                text: format!("{} — {}", hit.title, hit.url),
+                                action_cmd: Some(hit.url.clone()),
+                            });
+                        }
+                        lines.push(DrawerLine {
+                            tag: "AI".into(),
+                            text: "Need a worked step-by-step walkthrough? Escalate to Google AI Mode (udm=50)".into(),
+                            action_cmd: Some(format!("ask ai mode {} step by step solution", query)),
+                        });
+                        return Ok(CommandOutcome {
+                            status_line: search.summary.chars().take(110).collect(),
+                            spoken_text: Some(search.summary.clone()),
+                            drawer_title: Some("Screen Solver -> Tier 2 Private Research".into()),
+                            drawer_lines: lines,
+                            copy_payload: Some(search.summary.clone()),
+                            workflow_suggestion: None,
+                        });
+                    }
                 }
-                Ok(CommandOutcome {
-                    status_line: search.summary.chars().take(110).collect(),
-                    spoken_text: Some(search.summary.clone()),
-                    drawer_title: Some("Screen Solver -> Private Research".into()),
-                    drawer_lines: lines,
-                    copy_payload: Some(search.summary.clone()),
-                    workflow_suggestion: None,
-                })
+
+                // Tier 3 Auto-Escalation when Tier 1 & Tier 2 could not answer thoroughly
+                self.escalate_to_google_ai_mode(&format!("{} step by step solution", query))
             }
             Intent::AnalyzeImage { target, reverse_web } => {
                 let rep = if let Some(ref raw_p) = target {
@@ -618,13 +826,37 @@ impl AssistantCore {
                     return Ok(CommandOutcome {
                         status_line: format!("{} (copied)", res.summary),
                         spoken_text: Some(format!("{}. {}", res.summary, steps_spoken)),
-                        drawer_title: Some("Symbolic STEM Solver".into()),
+                        drawer_title: Some("Symbolic STEM Solver (Tier 1 Local)".into()),
                         drawer_lines: lines,
                         copy_payload: Some(res.answer),
                         workflow_suggestion: None,
                     });
                 }
-                anyhow::bail!("Could not solve '{}'", query)
+                if let Ok(search) =
+                    private_search::search_ephemeral(&query, self.searxng_url.as_deref())
+                {
+                    if !search.hits.is_empty() {
+                        let mut lines: Vec<DrawerLine> = search
+                            .key_points
+                            .iter()
+                            .map(|p| DrawerLine { tag: "SOL".into(), text: p.clone(), action_cmd: None })
+                            .collect();
+                        lines.push(DrawerLine {
+                            tag: "AI".into(),
+                            text: "Need deeper breakdown? Open Google AI Mode (udm=50)".into(),
+                            action_cmd: Some(format!("ask ai mode {} step by step", query)),
+                        });
+                        return Ok(CommandOutcome {
+                            status_line: search.summary.chars().take(110).collect(),
+                            spoken_text: Some(search.summary.clone()),
+                            drawer_title: Some("Tier 2 STEM Web Lookup".into()),
+                            drawer_lines: lines,
+                            copy_payload: Some(search.summary.clone()),
+                            workflow_suggestion: None,
+                        });
+                    }
+                }
+                self.escalate_to_google_ai_mode(&format!("{} step by step solution", query))
             }
             Intent::PrivateSearch { query, searxng_set } => {
                 if let Some(url) = searxng_set {
@@ -969,40 +1201,167 @@ impl AssistantCore {
                 match action.as_str() {
                     "enable" => {
                         let _ = self.launcher.activate_workspace("study", Some(&self.memory));
-                        let lines_raw = self.study.enable(&self.memory);
+                        let lines_raw = self.study.enable(&self.memory, &self.paths);
+                        self.hud_state.set_live_badges(
+                            self.study.badge_text(),
+                            self.study.namaz_countdown_text(),
+                            None,
+                        );
                         let lines = lines_raw
                             .into_iter()
                             .map(|l| DrawerLine { tag: "STUDY".into(), text: l, action_cmd: None })
                             .collect();
-                        let msg = "Autonomous NEET Study Mode activated. Focus Guard, hydration timer, and Jafari Namaz auto-pause are online.";
+                        let msg = "Autonomous NEET Study Mode activated. Lecture context anchored, Watchdog locked, hydration timer, and Jafari Namaz auto-pause online.";
                         return Ok(CommandOutcome {
-                            status_line: "NEET Study Mode ACTIVE".into(),
+                            status_line: "NEET Study Mode LOCKED & ACTIVE".into(),
                             spoken_text: Some(msg.into()),
-                            drawer_title: Some("Autonomous NEET Study Mode".into()),
+                            drawer_title: Some("Autonomous NEET Study Mode (Tamper-Proof)".into()),
                             drawer_lines: lines,
                             copy_payload: None,
                             workflow_suggestion: None,
                         });
                     }
+                    "disable" | "toggle" if self.study.is_locked() => {
+                        let (msg, challenge_lines) = self.study.begin_emergency_unlock();
+                        let confirm_cmd = self
+                            .study
+                            .pending_unlock
+                            .as_ref()
+                            .map(|c| format!("emergency unlock confirm {}", c.phrase));
+                        let mut lines: Vec<DrawerLine> = challenge_lines
+                            .into_iter()
+                            .map(|l| DrawerLine { tag: "LOCK".into(), text: l, action_cmd: None })
+                            .collect();
+                        if let Some(ref ccmd) = confirm_cmd {
+                            lines.push(DrawerLine {
+                                tag: "ACT".into(),
+                                text: "Click after 45s to Confirm Emergency Unlock".into(),
+                                action_cmd: Some(ccmd.clone()),
+                            });
+                        }
+                        return Ok(CommandOutcome {
+                            status_line: "Study Mode Locked — 45s emergency override required".into(),
+                            spoken_text: Some(msg),
+                            drawer_title: Some("Study Mode Tamper-Proof Lock".into()),
+                            drawer_lines: lines,
+                            copy_payload: confirm_cmd,
+                            workflow_suggestion: None,
+                        });
+                    }
                     "disable" => {
-                        self.study.disable(&self.memory);
-                        return Ok(CommandOutcome::simple("Study Mode turned off."));
+                        self.study.disable_legitimately(&self.memory);
+                        return Ok(CommandOutcome::simple("Study Mode is not active."));
                     }
                     "toggle" => {
-                        if self.study.active {
-                            self.study.disable(&self.memory);
-                            return Ok(CommandOutcome::simple("Study Mode turned off."));
-                        }
                         let _ = self.launcher.activate_workspace("study", Some(&self.memory));
-                        let lines_raw = self.study.enable(&self.memory);
+                        let lines_raw = self.study.enable(&self.memory, &self.paths);
+                        self.hud_state.set_live_badges(
+                            self.study.badge_text(),
+                            self.study.namaz_countdown_text(),
+                            None,
+                        );
                         let lines = lines_raw
                             .into_iter()
                             .map(|l| DrawerLine { tag: "STUDY".into(), text: l, action_cmd: None })
                             .collect();
                         return Ok(CommandOutcome {
-                            status_line: "NEET Study Mode ACTIVE".into(),
+                            status_line: "NEET Study Mode LOCKED & ACTIVE".into(),
                             spoken_text: Some("Autonomous NEET Study Mode activated.".into()),
-                            drawer_title: Some("Autonomous NEET Study Mode".into()),
+                            drawer_title: Some("Autonomous NEET Study Mode (Tamper-Proof)".into()),
+                            drawer_lines: lines,
+                            copy_payload: None,
+                            workflow_suggestion: None,
+                        });
+                    }
+                    "emergency_begin" => {
+                        let (msg, challenge_lines) = self.study.begin_emergency_unlock();
+                        let confirm_cmd = self
+                            .study
+                            .pending_unlock
+                            .as_ref()
+                            .map(|c| format!("emergency unlock confirm {}", c.phrase));
+                        let mut lines: Vec<DrawerLine> = challenge_lines
+                            .into_iter()
+                            .map(|l| DrawerLine { tag: "LOCK".into(), text: l, action_cmd: None })
+                            .collect();
+                        if let Some(ref ccmd) = confirm_cmd {
+                            lines.push(DrawerLine {
+                                tag: "ACT".into(),
+                                text: "Confirm Emergency Unlock (valid after 45s wait)".into(),
+                                action_cmd: Some(ccmd.clone()),
+                            });
+                        }
+                        return Ok(CommandOutcome {
+                            status_line: msg.clone(),
+                            spoken_text: Some(msg),
+                            drawer_title: Some("Emergency Study Unlock Challenge".into()),
+                            drawer_lines: lines,
+                            copy_payload: confirm_cmd,
+                            workflow_suggestion: None,
+                        });
+                    }
+                    "emergency_confirm" => {
+                        let msg = self.study.complete_emergency_unlock(&arg, &self.memory)?;
+                        self.hud_state.set_live_badges(None, self.study.namaz_countdown_text(), None);
+                        return Ok(CommandOutcome::simple(msg));
+                    }
+                    "allow_current" => {
+                        let msg = self.study.allow_current_foreground(&self.memory);
+                        return Ok(CommandOutcome::simple(msg));
+                    }
+                    "set_water" => {
+                        let mins: u32 = arg
+                            .split_whitespace()
+                            .find_map(|w| w.trim_end_matches('m').parse::<u32>().ok())
+                            .ok_or_else(|| anyhow::anyhow!("Pass minutes like 'set water interval 45'"))?;
+                        let msg = self.study.set_water_interval(mins, &self.memory);
+                        return Ok(CommandOutcome::simple(msg));
+                    }
+                    "set_browser" => {
+                        let hint = arg.trim().to_lowercase();
+                        if hint.is_empty() {
+                            anyhow::bail!("Pass browser name like 'set default browser zen'");
+                        }
+                        self.study.default_browser_hint = hint.clone();
+                        self.study.save_state(&self.memory);
+                        return Ok(CommandOutcome::simple(format!(
+                            "Default browser hint saved as '{}'.",
+                            hint
+                        )));
+                    }
+                    "stats" => {
+                        let today = Local::now().format("%Y-%m-%d").to_string();
+                        let stats = self.memory.load_today_study_analytics(&today);
+                        let mut lines: Vec<DrawerLine> = if stats.is_empty() {
+                            vec![DrawerLine {
+                                tag: "STAT".into(),
+                                text: "No completed subject blocks logged yet today — keep your lecture open.".into(),
+                                action_cmd: None,
+                            }]
+                        } else {
+                            stats
+                                .into_iter()
+                                .map(|(subj, focused_secs, blocked, water, namaz)| DrawerLine {
+                                    tag: "STAT".into(),
+                                    text: format!(
+                                        "{}: {:.1}m focused | {} distractions blocked | {} hydration | {} namaz",
+                                        subj,
+                                        focused_secs as f64 / 60.0,
+                                        blocked,
+                                        water,
+                                        namaz
+                                    ),
+                                    action_cmd: None,
+                                })
+                                .collect()
+                        };
+                        for l in self.study.status_lines() {
+                            lines.push(DrawerLine { tag: "STUDY".into(), text: l, action_cmd: None });
+                        }
+                        return Ok(CommandOutcome {
+                            status_line: "Today's NEET Study Analytics".into(),
+                            spoken_text: Some("Showing today's study analytics by subject.".into()),
+                            drawer_title: Some("NEET Study Analytics & Subject Log".into()),
                             drawer_lines: lines,
                             copy_payload: None,
                             workflow_suggestion: None,
@@ -1165,30 +1524,92 @@ impl AssistantCore {
                 Ok(CommandOutcome::simple("I'm listening—what would you like to do?"))
             }
             Intent::FindFiles { query } => {
-                let (hits, elapsed_ms) = self.fast_index.search_natural(&query, 16)?;
+                let (hits, elapsed_ms) = self.fast_index.search_natural(&query, 14)?;
                 if hits.is_empty() {
                     return Ok(CommandOutcome::simple(format!(
-                        "No local files matched '{}' ({:.1} ms).",
+                        "No local files matched '{}' ({:.1} ms | {}).",
+                        query,
+                        elapsed_ms,
+                        self.fast_index.index_status_text()
+                    )));
+                }
+                let mut lines: Vec<DrawerLine> = hits
+                    .iter()
+                    .map(|f| {
+                        let ps = f.full_path.to_string_lossy().into_owned();
+                        let tag = fast_search::file_type_tag(&f.full_path).to_string();
+                        let parent = fast_search::truncated_parent(&f.full_path, 46);
+                        DrawerLine {
+                            tag,
+                            text: format!("{}  |  {}  |  {} KB", f.file_name, parent, f.size_kb),
+                            action_cmd: Some(format!("__open_path:{}", ps)),
+                        }
+                    })
+                    .collect();
+                if let Some(first) = hits.first() {
+                    let ps = first.full_path.to_string_lossy().into_owned();
+                    if let Some(craft) = CraftKind::from_file_ext(&first.full_path) {
+                        lines.push(DrawerLine {
+                            tag: "ACT".into(),
+                            text: format!("Edit Top Hit in {}", craft.display_name()),
+                            action_cmd: Some(format!("{} open {}", craft.alias(), ps)),
+                        });
+                    }
+                    if let Some(parent) = first.full_path.parent() {
+                        lines.push(DrawerLine {
+                            tag: "ACT".into(),
+                            text: format!("Open Folder ({})", parent.display()),
+                            action_cmd: Some(format!("__open_folder:{}", parent.display())),
+                        });
+                    }
+                }
+                Ok(CommandOutcome {
+                    status_line: format!(
+                        "Found {} file(s) in {:.1} ms ({})",
+                        hits.len(),
+                        elapsed_ms,
+                        self.fast_index.index_status_text()
+                    ),
+                    spoken_text: Some(format!("Found {} files.", hits.len())),
+                    drawer_title: Some(format!("Fast OS Search ('{}' — {:.1} ms)", query, elapsed_ms)),
+                    drawer_lines: lines,
+                    copy_payload: hits.first().map(|f| f.full_path.to_string_lossy().into_owned()),
+                    workflow_suggestion: None,
+                })
+            }
+            Intent::FindInsideDocs { query } => {
+                let (hits, elapsed_ms) =
+                    self.fast_index
+                        .search_inside_documents(&query, Some(&self.memory), 12)?;
+                if hits.is_empty() {
+                    return Ok(CommandOutcome::simple(format!(
+                        "No indexed documents contained '{}' ({:.1} ms).",
                         query, elapsed_ms
                     )));
                 }
                 let lines = hits
                     .iter()
-                    .map(|f| {
-                        let ps = f.full_path.to_string_lossy().into_owned();
+                    .map(|h| {
+                        let ps = h.full_path.to_string_lossy().into_owned();
+                        let tag = if h.type_tag.is_empty() {
+                            fast_search::file_type_tag(&h.full_path).to_string()
+                        } else {
+                            h.type_tag.to_string()
+                        };
+                        let parent = fast_search::truncated_parent(&h.full_path, 38);
                         DrawerLine {
-                            tag: "FILE".into(),
-                            text: format!("{} ({} KB) — {}", f.file_name, f.size_kb, ps),
-                            action_cmd: Some(ps),
+                            tag,
+                            text: format!("{} ({} | {} KB) — {}", h.file_name, parent, h.size_kb, h.snippet),
+                            action_cmd: Some(format!("__open_path:{}", ps)),
                         }
                     })
                     .collect();
                 Ok(CommandOutcome {
-                    status_line: format!("Found {} file(s) in {:.1} ms", hits.len(), elapsed_ms),
-                    spoken_text: Some(format!("Found {} files.", hits.len())),
-                    drawer_title: Some(format!("Fast OS Search ('{}' — {:.1} ms)", query, elapsed_ms)),
+                    status_line: format!("Matched inside {} document(s) in {:.1} ms", hits.len(), elapsed_ms),
+                    spoken_text: Some(format!("Found {} matching documents.", hits.len())),
+                    drawer_title: Some(format!("Inside-Document Search ('{}' — {:.1} ms)", query, elapsed_ms)),
                     drawer_lines: lines,
-                    copy_payload: hits.first().map(|f| f.full_path.to_string_lossy().into_owned()),
+                    copy_payload: hits.first().map(|h| h.full_path.to_string_lossy().into_owned()),
                     workflow_suggestion: None,
                 })
             }
@@ -1228,6 +1649,7 @@ impl AssistantCore {
             Intent::WorkspaceMode { mode } => {
                 let msg = self.launcher.activate_workspace(&mode, Some(&self.memory))?;
                 if mode == "study" {
+                    let _ = self.study.enable(&self.memory, &self.paths);
                     let p = self.pomodoro.start_focus("Study", 50);
                     return Ok(CommandOutcome::simple(format!("{} {}", msg, p)));
                 }
@@ -1485,6 +1907,48 @@ impl AssistantCore {
                 anyhow::bail!("No app, solver, or command matched '{}'", text)
             }
         }
+    }
+
+    fn escalate_to_google_ai_mode(&mut self, raw_q: &str) -> Result<CommandOutcome> {
+        let clean_q = raw_q
+            .replace(['\r', '\n'], " ")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if clean_q.is_empty() {
+            anyhow::bail!("Nothing to ask Google AI Mode.");
+        }
+        self.study.register_ai_escalation(&clean_q);
+        let url = format!(
+            "https://www.google.com/search?udm=50&q={}",
+            private_search::url_encode_pub(&clean_q)
+        );
+        let _ = self.launcher.launch(&url, Some(&self.memory))?;
+        let lines = vec![
+            DrawerLine {
+                tag: "AI".into(),
+                text: format!("Escalated query: {}", clean_q),
+                action_cmd: None,
+            },
+            DrawerLine {
+                tag: "ACT".into(),
+                text: "Read Answer to Drawer (capture rendered Google AI Mode tab)".into(),
+                action_cmd: Some("__read_ai_mode_answer".into()),
+            },
+            DrawerLine {
+                tag: "LINK".into(),
+                text: format!("Google AI Mode URL — {}", url),
+                action_cmd: Some(url.clone()),
+            },
+        ];
+        Ok(CommandOutcome {
+            status_line: format!("Opened Google AI Mode (udm=50) for '{}'", clean_q.chars().take(65).collect::<String>()),
+            spoken_text: Some("Opening Google AI Mode now. Click Read Answer to Drawer once it finishes loading.".into()),
+            drawer_title: Some("Tier-3 Google AI Mode Escalation".into()),
+            drawer_lines: lines,
+            copy_payload: Some(url),
+            workflow_suggestion: None,
+        })
     }
 }
 

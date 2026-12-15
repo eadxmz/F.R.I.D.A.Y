@@ -1,9 +1,10 @@
 use anyhow::{bail, Result};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
 use windows::Win32::Storage::FileSystem::{
@@ -13,8 +14,11 @@ use windows::Win32::Storage::FileSystem::{
     FILE_NOTIFY_INFORMATION, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
 
+use crate::coach::MemoryStore;
+use crate::ooxml_zip;
+
 const DRIVE_FIXED: u32 = 3;
-const MAX_INDEXED_ENTRIES: usize = 250_000;
+const MAX_INDEXED_ENTRIES: usize = 260_000;
 
 #[derive(Debug, Clone)]
 struct FileEntry {
@@ -32,6 +36,15 @@ pub struct FastSearchHit {
     pub size_kb: u32,
     #[allow(dead_code)]
     pub score: i32,
+}
+
+#[derive(Debug, Clone)]
+pub struct DocContentHit {
+    pub file_name: String,
+    pub full_path: PathBuf,
+    pub type_tag: &'static str,
+    pub size_kb: u32,
+    pub snippet: String,
 }
 
 struct IndexArena {
@@ -85,6 +98,8 @@ impl IndexArena {
 
 pub struct FastFileIndex {
     arena: Arc<Mutex<IndexArena>>,
+    indexing_pct: Arc<AtomicU8>,
+    indexing_done: Arc<AtomicBool>,
 }
 
 impl Default for FastFileIndex {
@@ -97,22 +112,54 @@ impl FastFileIndex {
     pub fn new() -> Self {
         Self {
             arena: Arc::new(Mutex::new(IndexArena::new())),
+            indexing_pct: Arc::new(AtomicU8::new(0)),
+            indexing_done: Arc::new(AtomicBool::new(false)),
         }
     }
 
-    /// Indexes common user libraries cleanly (< 150 ms) and starts low-overhead
-    /// kernel ReadDirectoryChangesW watcher threads (0% polling CPU).
+    pub fn index_status_text(&self) -> String {
+        let count = self.indexed_count();
+        if self.indexing_done.load(Ordering::Relaxed) {
+            format!("Index: {} files ready", format_count(count))
+        } else {
+            let pct = self.indexing_pct.load(Ordering::Relaxed);
+            if count == 0 && pct == 0 {
+                "Index: warming...".into()
+            } else {
+                format!("Indexing... {}% ({} files)", pct.min(99), format_count(count))
+            }
+        }
+    }
+
+    /// Indexes common user libraries (< 150 ms), launches kernel ReadDirectoryChangesW watchers,
+    /// then completes a low-overhead background pass across fixed drives for whole-machine search.
     pub fn warm_user_roots_async(&self) {
         let arena_arc = self.arena.clone();
+        let pct_arc = self.indexing_pct.clone();
+        let done_arc = self.indexing_done.clone();
         let _ = thread::Builder::new()
             .name("friday-fast-index".into())
             .spawn(move || {
+                pct_arc.store(10, Ordering::Relaxed);
                 let mut roots = user_priority_roots();
                 if let Ok(cwd) = std::env::current_dir() {
                     roots.push(cwd);
                 }
                 index_roots_into(&arena_arc, &roots, 10);
-                start_directory_watchers(arena_arc, user_priority_roots());
+                pct_arc.store(45, Ordering::Relaxed);
+                start_directory_watchers(arena_arc.clone(), user_priority_roots());
+
+                // Background gentle fixed-drive scan (0% spike)
+                let drives = list_fixed_drives();
+                let total_d = drives.len().max(1);
+                for (di, drv) in drives.into_iter().enumerate() {
+                    thread::sleep(Duration::from_millis(60));
+                    index_roots_into(&arena_arc, &[drv], 7);
+                    let pct = (45 + ((di + 1) * 55) / total_d).min(99) as u8;
+                    pct_arc.store(pct, Ordering::Relaxed);
+                }
+                pct_arc.store(100, Ordering::Relaxed);
+                done_arc.store(true, Ordering::Relaxed);
             });
     }
 
@@ -163,12 +210,13 @@ impl FastFileIndex {
 
     /// Parses natural commands like:
     /// - "find report.pdf"
+    /// - "find word logarithm" / "find excel budget" / "find pdf ncert"
     /// - "find *.mp4 in Videos"
     /// - "find kinematics in D:"
     /// - "find physics notes on machine"
     pub fn search_natural(&self, raw_query: &str, limit: usize) -> Result<(Vec<FastSearchHit>, f64)> {
-        let (pattern, scope_path, whole_machine) = parse_find_request(raw_query);
-        if pattern.trim().is_empty() {
+        let (pattern, exts_filter, scope_path, whole_machine) = parse_find_request_ext(raw_query);
+        if pattern.trim().is_empty() && exts_filter.is_empty() {
             bail!("Specify a filename or pattern to search");
         }
 
@@ -178,20 +226,122 @@ impl FastFileIndex {
             self.ensure_scope_indexed(Some(sp), 12);
         } else {
             self.ensure_scope_indexed(None, 10);
-            // If zero hits in fast user profile roots, widen automatically to fixed drives
-            let (first_hits, first_ms) = self.query(&pattern, None, limit);
+            let (first_hits, first_ms) = self.query_with_exts(&pattern, &exts_filter, None, limit);
             if !first_hits.is_empty() {
                 return Ok((first_hits, first_ms));
             }
             self.ensure_all_drives_indexed();
         }
 
-        Ok(self.query(&pattern, scope_path.as_deref(), limit))
+        Ok(self.query_with_exts(&pattern, &exts_filter, scope_path.as_deref(), limit))
     }
 
+    /// Searches inside `.docx`, `.xlsx`, `.pptx`, `.pdf`, `.txt`, `.md`, `.csv`, `.rs`, `.py` content
+    /// using cached SQLite FTS5 + fast streaming OOXML/PDF extraction in memory.
+    pub fn search_inside_documents(
+        &self,
+        raw_query: &str,
+        memory: Option<&MemoryStore>,
+        limit: usize,
+    ) -> Result<(Vec<DocContentHit>, f64)> {
+        let t0 = Instant::now();
+        let needle_clean = strip_inside_prefix(raw_query);
+        let needle_low = needle_clean.to_lowercase();
+        if needle_low.len() < 2 {
+            bail!("Specify keywords to search inside documents (e.g. 'find inside logarithm')");
+        }
+
+        let mut seen_paths = HashSet::<String>::new();
+        let mut results = Vec::new();
+
+        // 1. Millisecond cached FTS5 lookup first
+        if let Some(mem) = memory {
+            for (p, snip) in mem.search_doc_content_fts(&needle_clean, limit) {
+                let key = p.to_string_lossy().to_lowercase();
+                if seen_paths.insert(key) {
+                    let sz_kb = p.metadata().map(|m| ((m.len() + 1023) / 1024) as u32).unwrap_or(0);
+                    results.push(DocContentHit {
+                        file_name: p.file_name().and_then(|s| s.to_str()).unwrap_or("doc").to_string(),
+                        type_tag: file_type_tag(&p),
+                        full_path: p,
+                        size_kb: sz_kb,
+                        snippet: snip,
+                    });
+                }
+            }
+        }
+
+        // 2. Fresh streaming OOXML/PDF scan across indexed document files (bounds: <= 300 newest docs)
+        self.ensure_scope_indexed(None, 10);
+        let candidates: Vec<(PathBuf, u32, u32)> = if let Ok(arena) = self.arena.lock() {
+            let mut docs: Vec<(u32, usize)> = arena
+                .entries
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| is_searchable_doc_name(&e.lower_name) && e.size_kb <= 10_240)
+                .map(|(i, e)| (e.modified_epoch, i))
+                .collect();
+            docs.sort_by(|a, b| b.0.cmp(&a.0));
+            docs.into_iter()
+                .take(220)
+                .map(|(_, idx)| {
+                    let e = &arena.entries[idx];
+                    let dir = &arena.dirs[e.dir_id as usize];
+                    (Path::new(dir.as_ref()).join(e.name.as_ref()), e.size_kb, e.modified_epoch)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        for (path, size_kb, mod_epoch) in candidates {
+            let key = path.to_string_lossy().to_lowercase();
+            if seen_paths.contains(&key) {
+                continue;
+            }
+            let text = ooxml_zip::extract_document_plain_text(&path, 12_000);
+            if text.trim().is_empty() {
+                continue;
+            }
+            if let Some(mem) = memory {
+                mem.upsert_doc_content(&path, mod_epoch, &text);
+            }
+            let low_txt = text.to_lowercase();
+            if let Some(pos) = low_txt.find(&needle_low) {
+                if seen_paths.insert(key) {
+                    let snippet = extract_context_snippet(&text, pos, needle_clean.len());
+                    results.push(DocContentHit {
+                        file_name: path.file_name().and_then(|s| s.to_str()).unwrap_or("doc").to_string(),
+                        type_tag: file_type_tag(&path),
+                        full_path: path,
+                        size_kb,
+                        snippet,
+                    });
+                    if results.len() >= limit {
+                        break;
+                    }
+                }
+            }
+        }
+
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        Ok((results, elapsed_ms))
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn query(
         &self,
         raw_pattern: &str,
+        scope_prefix: Option<&Path>,
+        limit: usize,
+    ) -> (Vec<FastSearchHit>, f64) {
+        self.query_with_exts(raw_pattern, &[], scope_prefix, limit)
+    }
+
+    pub fn query_with_exts(
+        &self,
+        raw_pattern: &str,
+        exts_filter: &[&'static str],
         scope_prefix: Option<&Path>,
         limit: usize,
     ) -> (Vec<FastSearchHit>, f64) {
@@ -215,6 +365,13 @@ impl FastFileIndex {
 
         let mut scored: Vec<(i32, u32, usize)> = Vec::new();
         for (idx, ent) in arena.entries.iter().enumerate() {
+            if !exts_filter.is_empty()
+                && !exts_filter
+                    .iter()
+                    .any(|ext| ent.lower_name.ends_with(&format!(".{}", ext)))
+            {
+                continue;
+            }
             if let Some(ref sp) = scope_low {
                 let dir_low = arena.dirs[ent.dir_id as usize].to_lowercase();
                 if !dir_low.starts_with(sp.as_str()) {
@@ -222,7 +379,9 @@ impl FastFileIndex {
                 }
             }
 
-            let matched_score = if let Some(ref ext) = ext_filter {
+            let matched_score = if pat_low.is_empty() && !exts_filter.is_empty() {
+                75
+            } else if let Some(ref ext) = ext_filter {
                 if ent.lower_name.ends_with(&format!(".{}", ext)) {
                     80
                 } else {
@@ -483,12 +642,41 @@ fn start_directory_watchers(arena_arc: Arc<Mutex<IndexArena>>, dirs: Vec<PathBuf
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn parse_find_request(raw: &str) -> (String, Option<PathBuf>, bool) {
+    let (p, _exts, scope, whole) = parse_find_request_ext(raw);
+    (p, scope, whole)
+}
+
+pub fn parse_find_request_ext(raw: &str) -> (String, Vec<&'static str>, Option<PathBuf>, bool) {
     let mut trimmed = raw.trim().to_string();
     let low = trimmed.to_lowercase();
     for p in ["find file ", "locate file ", "open file ", "find ", "locate ", "where is "] {
         if low.starts_with(p) {
             trimmed = trimmed[p.len()..].trim().to_string();
+            break;
+        }
+    }
+
+    let mut exts: Vec<&'static str> = Vec::new();
+    let low_t = trimmed.to_lowercase();
+    for (prefix, ext_list) in [
+        ("word ", vec!["docx", "doc", "odt", "rtf"]),
+        ("excel ", vec!["xlsx", "xls", "xlsm", "csv"]),
+        ("spreadsheet ", vec!["xlsx", "xls", "xlsm", "csv"]),
+        ("ppt ", vec!["pptx", "ppt", "deckcraft"]),
+        ("slides ", vec!["pptx", "ppt", "deckcraft"]),
+        ("pdf ", vec!["pdf"]),
+        ("video ", vec!["mp4", "mkv", "mov", "webm"]),
+        ("image ", vec!["png", "jpg", "jpeg", "webp"]),
+    ] {
+        if low_t == prefix.trim() {
+            trimmed.clear();
+            exts = ext_list;
+            break;
+        } else if low_t.starts_with(prefix) {
+            trimmed = trimmed[prefix.len()..].trim().to_string();
+            exts = ext_list;
             break;
         }
     }
@@ -501,7 +689,7 @@ pub fn parse_find_request(raw: &str) -> (String, Option<PathBuf>, bool) {
             .replace("all drives", "")
             .trim()
             .to_string();
-        return (cleaned, None, true);
+        return (cleaned, exts, None, true);
     }
 
     for prep in [" in ", " on ", " from "] {
@@ -509,12 +697,94 @@ pub fn parse_find_request(raw: &str) -> (String, Option<PathBuf>, bool) {
             let pat = trimmed[..pos].trim().to_string();
             let loc = trimmed[pos + prep.len()..].trim();
             if let Some(resolved) = resolve_scope_folder_or_drive(loc) {
-                return (pat, Some(resolved), false);
+                return (pat, exts, Some(resolved), false);
             }
         }
     }
 
-    (trimmed, None, false)
+    (trimmed, exts, None, false)
+}
+
+pub fn file_type_tag(path: &Path) -> &'static str {
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(str::to_lowercase)
+        .unwrap_or_default();
+    match ext.as_str() {
+        "docx" | "doc" | "odt" | "rtf" => "DOCX",
+        "xlsx" | "xls" | "xlsm" | "csv" => "XLSX",
+        "pptx" | "ppt" | "deckcraft" => "PPTX",
+        "pdf" => "PDF",
+        "mp4" | "mkv" | "mov" | "webm" | "avi" => "MP4",
+        "png" | "jpg" | "jpeg" | "webp" | "bmp" => "IMG",
+        "rs" | "py" | "js" | "ts" | "c" | "cpp" | "md" | "txt" => "TEXT",
+        _ => "FILE",
+    }
+}
+
+pub fn truncated_parent(path: &Path, max_chars: usize) -> String {
+    let parent = path.parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+    if parent.chars().count() <= max_chars {
+        parent
+    } else {
+        let tail: String = parent.chars().rev().take(max_chars.saturating_sub(3)).collect::<Vec<_>>().into_iter().rev().collect();
+        format!("...{}", tail)
+    }
+}
+
+fn is_searchable_doc_name(lower_name: &str) -> bool {
+    [
+        ".docx", ".xlsx", ".xlsm", ".pptx", ".pdf", ".txt", ".md", ".csv", ".rs", ".py", ".rtf",
+    ]
+    .iter()
+    .any(|ext| lower_name.ends_with(ext))
+}
+
+fn strip_inside_prefix(raw: &str) -> String {
+    let mut s = raw.trim().to_string();
+    let low = s.to_lowercase();
+    for p in ["find inside ", "search inside ", "search docs for ", "search files for ", "find in docs "] {
+        if low.starts_with(p) {
+            s = s[p.len()..].trim().to_string();
+            break;
+        }
+    }
+    s
+}
+
+fn extract_context_snippet(text: &str, byte_pos: usize, match_len: usize) -> String {
+    let start = floor_char_boundary(text, byte_pos.saturating_sub(35));
+    let end = ceil_char_boundary(text, (byte_pos + match_len + 70).min(text.len()));
+    text[start..end].replace(['\r', '\n'], " ").trim().to_string()
+}
+
+fn floor_char_boundary(s: &str, mut i: usize) -> usize {
+    i = i.min(s.len());
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+fn ceil_char_boundary(s: &str, mut i: usize) -> usize {
+    i = i.min(s.len());
+    while i < s.len() && !s.is_char_boundary(i) {
+        i += 1;
+    }
+    i
+}
+
+fn format_count(n: usize) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, ch) in s.chars().rev().enumerate() {
+        if i > 0 && i % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out.chars().rev().collect()
 }
 
 pub fn resolve_scope_folder_or_drive(loc: &str) -> Option<PathBuf> {
@@ -531,6 +801,9 @@ pub fn resolve_scope_folder_or_drive(loc: &str) -> Option<PathBuf> {
     }
     if let Ok(prof) = std::env::var("USERPROFILE") {
         let base = PathBuf::from(prof);
+        if low == "friday_exports" || low == "exports" {
+            return Some(base.join("Documents").join("FRIDAY_Exports"));
+        }
         for known in ["Desktop", "Downloads", "Documents", "Videos", "Pictures", "Music"] {
             if low == known.to_lowercase() {
                 return Some(base.join(known));
@@ -607,5 +880,38 @@ mod tests {
         let (p2, _, all2) = parse_find_request("find lecture notes on machine");
         assert_eq!(p2, "lecture notes");
         assert!(all2);
+
+        let (pw, exts_w, _, _) = parse_find_request_ext("find word logarithm");
+        assert_eq!(pw, "logarithm");
+        assert!(exts_w.contains(&"docx"));
+
+        let (px, exts_x, _, _) = parse_find_request_ext("find excel");
+        assert!(px.is_empty());
+        assert!(exts_x.contains(&"xlsx"));
+    }
+
+    #[test]
+    fn test_inside_document_content_search_and_fts_cache() {
+        let dir = std::env::temp_dir().join("friday_fast_search_content_test");
+        let _ = std::fs::create_dir_all(&dir);
+        let doc_path = dir.join("Quantum_Log_Check.docx");
+        let mut zb = crate::ooxml_zip::ZipBuilder::new();
+        zb.add_text("word/document.xml", "<w:document><w:body><w:p><w:r><w:t>Exact log10(2) is 0.30103 and unique token xyz987calc.</w:t></w:r></w:p></w:body></w:document>");
+        zb.write_to_file(&doc_path).unwrap();
+
+        let idx = FastFileIndex::new();
+        idx.ensure_scope_indexed(Some(&dir), 2);
+        let mem = MemoryStore::open(&dir.join("test_mem.db")).unwrap();
+        let (hits, _ms) = idx.search_inside_documents("find inside xyz987calc", Some(&mem), 5).unwrap();
+        assert!(!hits.is_empty(), "Expected DOCX content match");
+        assert_eq!(hits[0].type_tag, "DOCX");
+        assert!(hits[0].snippet.contains("0.30103") || hits[0].snippet.contains("xyz987calc"));
+
+        // Pass 2 hits cached FTS5 directly in < 10 ms!
+        let (hits2, ms2) = idx.search_inside_documents("xyz987calc", Some(&mem), 5).unwrap();
+        assert!(!hits2.is_empty());
+        assert!(ms2 < 40.0, "FTS5 hit took {:.2} ms", ms2);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

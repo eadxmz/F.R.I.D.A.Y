@@ -3,7 +3,7 @@ use chrono::{Datelike, Local, Timelike};
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -666,6 +666,24 @@ impl MemoryStore {
                 pref_val TEXT NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS study_subject_stats (
+                study_date TEXT NOT NULL,
+                subject TEXT NOT NULL,
+                focused_secs INTEGER NOT NULL DEFAULT 0,
+                distractions_blocked INTEGER NOT NULL DEFAULT 0,
+                hydration_count INTEGER NOT NULL DEFAULT 0,
+                namaz_pauses INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (study_date, subject)
+            );
+
+            CREATE VIRTUAL TABLE IF NOT EXISTS doc_content_fts USING fts5(
+                full_path,
+                file_name,
+                ext,
+                modified_epoch UNINDEXED,
+                content_snippet
+            );
+
             CREATE VIRTUAL TABLE IF NOT EXISTS macros_fts USING fts5(
                 trigger_phrase,
                 action_json
@@ -1129,6 +1147,124 @@ impl MemoryStore {
         let val = self.get_pref("orb_pos")?;
         let (xs, ys) = val.split_once(',')?;
         Some((xs.parse().ok()?, ys.parse().ok()?))
+    }
+
+    pub fn upsert_doc_content(&self, full_path: &Path, modified_epoch: u32, text: &str) {
+        let fp = full_path.to_string_lossy().into_owned();
+        let fname = full_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_string();
+        let ext = full_path
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_lowercase();
+        let body: String = text.chars().take(12_000).collect();
+        let existing_mod: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT modified_epoch FROM doc_content_fts WHERE full_path = ?1 LIMIT 1",
+                params![fp],
+                |r| r.get(0),
+            )
+            .ok();
+        if existing_mod == Some(modified_epoch as i64) {
+            return;
+        }
+        let _ = self
+            .conn
+            .execute("DELETE FROM doc_content_fts WHERE full_path = ?1", params![fp]);
+        let _ = self.conn.execute(
+            "INSERT INTO doc_content_fts (full_path, file_name, ext, modified_epoch, content_snippet)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![fp, fname, ext, modified_epoch as i64, body],
+        );
+    }
+
+    pub fn search_doc_content_fts(&self, query: &str, limit: usize) -> Vec<(PathBuf, String)> {
+        let clean_terms: Vec<String> = query
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|t| t.len() >= 2)
+            .map(|t| format!("{}*", t.to_lowercase()))
+            .collect();
+        if clean_terms.is_empty() {
+            return Vec::new();
+        }
+        let match_expr = clean_terms.join(" ");
+        let mut out = Vec::new();
+        if let Ok(mut stmt) = self.conn.prepare(
+            "SELECT full_path, snippet(doc_content_fts, 4, '[', ']', '...', 18)
+             FROM doc_content_fts
+             WHERE doc_content_fts MATCH ?1
+             LIMIT ?2",
+        ) {
+            if let Ok(rows) = stmt.query_map(params![match_expr, limit as i64], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            }) {
+                for row in rows.flatten() {
+                    let p = PathBuf::from(row.0);
+                    if p.exists() {
+                        out.push((p, row.1));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    pub fn record_study_analytics(
+        &self,
+        study_date: &str,
+        subject: &str,
+        add_focused_secs: u32,
+        add_blocked: u32,
+        add_hydration: u32,
+        add_namaz: u32,
+    ) {
+        let _ = self.conn.execute(
+            "INSERT INTO study_subject_stats (study_date, subject, focused_secs, distractions_blocked, hydration_count, namaz_pauses)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(study_date, subject) DO UPDATE SET
+               focused_secs = focused_secs + excluded.focused_secs,
+               distractions_blocked = distractions_blocked + excluded.distractions_blocked,
+               hydration_count = hydration_count + excluded.hydration_count,
+               namaz_pauses = namaz_pauses + excluded.namaz_pauses",
+            params![
+                study_date,
+                subject,
+                add_focused_secs as i64,
+                add_blocked as i64,
+                add_hydration as i64,
+                add_namaz as i64
+            ],
+        );
+    }
+
+    pub fn load_today_study_analytics(&self, study_date: &str) -> Vec<(String, u32, u32, u32, u32)> {
+        let mut out = Vec::new();
+        if let Ok(mut stmt) = self.conn.prepare(
+            "SELECT subject, focused_secs, distractions_blocked, hydration_count, namaz_pauses
+             FROM study_subject_stats
+             WHERE study_date = ?1
+             ORDER BY focused_secs DESC",
+        ) {
+            if let Ok(rows) = stmt.query_map(params![study_date], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)? as u32,
+                    r.get::<_, i64>(2)? as u32,
+                    r.get::<_, i64>(3)? as u32,
+                    r.get::<_, i64>(4)? as u32,
+                ))
+            }) {
+                for row in rows.flatten() {
+                    out.push(row);
+                }
+            }
+        }
+        out
     }
 }
 

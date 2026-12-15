@@ -23,11 +23,13 @@ jobs:
       - name: Run unit tests
         run: cargo test
 
-      - name: Build size-optimized release binary
+      - name: Build size-optimized release binaries
         run: cargo build --release
 
-      - name: Upload friday.exe artifact
+      - name: Upload Windows x64 binaries
         uses: actions/upload-artifact@v4
         with:
           name: friday-windows-x64
-          path: target/release/friday.exe
+          path: |
+            target/release/friday.exe
+            target/release/friday-watchdog.exe

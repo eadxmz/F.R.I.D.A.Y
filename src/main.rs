@@ -4,24 +4,29 @@ mod artcraft;
 mod chat;
 mod coach;
 mod code_assist;
+mod doc_gen;
 mod fast_search;
 mod gui_auto;
 mod hud;
 mod image_intel;
 mod launcher;
 mod media_ctrl;
+mod media_fetch;
 mod namaz;
 mod nlu;
 mod observer;
+mod ooxml_zip;
 mod paths;
 mod private_search;
 mod router;
 mod solver;
 mod study_guard;
 mod sys_gov;
+mod tray_menu;
 mod video_editor;
 mod vision_ocr;
 mod voice;
+mod watchdog;
 
 use anyhow::Result;
 use chrono::Local;
@@ -55,7 +60,37 @@ struct UiInbox {
     pomo_active: Option<bool>,
 }
 
+fn install_crash_hook() {
+    let paths = paths::AppPaths::resolve();
+    let log_path = paths.data_dir.join("crash.log");
+    std::panic::set_hook(Box::new(move |info| {
+        let ts = Local::now().format("%Y-%m-%d %H:%M:%S");
+        let loc = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "unknown".into());
+        let msg = if let Some(s) = info.payload().downcast_ref::<&str>() {
+            (*s).to_string()
+        } else if let Some(s) = info.payload().downcast_ref::<String>() {
+            s.clone()
+        } else {
+            "unknown panic".to_string()
+        };
+        let entry = format!("[{}] PANIC at {}: {}\n", ts, loc, msg);
+        let _ = std::fs::create_dir_all(paths.data_dir.as_path());
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)
+        {
+            use std::io::Write;
+            let _ = f.write_all(entry.as_bytes());
+        }
+    }));
+}
+
 fn main() {
+    install_crash_hook();
     if let Err(err) = run() {
         let msg = format!("F.R.I.D.A.Y. startup error: {:#}\n", err);
         let _ = std::fs::write(std::env::temp_dir().join("friday_startup_error.log"), &msg);
@@ -138,6 +173,12 @@ fn dispatch_study_notification(
             let _ = engine.speak(alert);
         }
     }
+    hud_state_w.set_study_locked(core.study.is_locked());
+    hud_state_w.set_live_badges(
+        core.study.badge_text(),
+        core.study.namaz_countdown_text(),
+        tts_w.as_ref().map(|t| t.is_muted()),
+    );
     let drawer_lines: Vec<router::DrawerLine> = note
         .drawer_lines
         .into_iter()
@@ -182,7 +223,9 @@ fn run_command_job(
     inbox_w: &Mutex<UiInbox>,
     hud_hwnd_raw: isize,
 ) {
-    if cmd_text.eq_ignore_ascii_case("quit") || cmd_text.eq_ignore_ascii_case("exit") {
+    if (cmd_text.eq_ignore_ascii_case("quit") || cmd_text.eq_ignore_ascii_case("exit"))
+        && !core.study.is_locked()
+    {
         unsafe {
             PostMessageW(
                 std::ptr::null_mut(),
@@ -193,13 +236,20 @@ fn run_command_job(
         }
         return;
     }
+    let effective_cmd = if cmd_text.eq_ignore_ascii_case("quit")
+        || cmd_text.eq_ignore_ascii_case("exit")
+    {
+        "emergency unlock"
+    } else {
+        cmd_text
+    };
     let progress_cb = |pct: f32, msg: String| {
         if let Ok(mut g) = hud_state_w.inner.lock() {
             g.video_progress = Some((pct, msg));
         }
         post_ui(hud_hwnd_raw, hud::WM_APP_VIDEO_PROGRESS);
     };
-    let outcome = match core.execute_command(cmd_text, &progress_cb) {
+    let outcome = match core.execute_command(effective_cmd, &progress_cb) {
         Ok(out) => {
             if let Some(ref spoken) = out.spoken_text {
                 if let Some(ref engine) = tts_w {
@@ -210,10 +260,13 @@ fn run_command_job(
         }
         Err(err) => router::CommandOutcome::simple(format!("Error: {}", err)),
     };
+    hud_state_w.set_study_locked(core.study.is_locked());
+    hud_state_w.set_index_status(core.fast_index.index_status_text());
+    hud_state_w.set_piper_repair(tts_w.as_ref().and_then(|t| t.needs_piper_repair()));
     hud_state_w.set_live_badges(
         core.study.badge_text(),
         core.study.namaz_countdown_text(),
-        None,
+        tts_w.as_ref().map(|t| t.is_muted()),
     );
     if !core.pomodoro.is_active() {
         hud_state_w.set_timer(core.study.badge_text().unwrap_or_default());
@@ -263,7 +316,15 @@ fn run() -> Result<()> {
     let vault = coach::ZstdKnowledgeVault::load_or_seed(&app_paths.vault_path)?;
     memory.sync_vault_fts(vault.cards());
     let pomodoro = coach::PomodoroEngine::new();
-    let study = study_guard::StudyModeEngine::load_from_memory(&memory);
+    let restore_study = std::env::args().any(|a| a == "--restore-study")
+        || watchdog::lock_file_present(&app_paths);
+    let mut study = study_guard::StudyModeEngine::load_from_memory(&memory);
+    if restore_study {
+        let _ = study.enable(&memory, &app_paths);
+        hud_state.set_study_locked(true);
+        hud_state.set_live_badges(study.badge_text(), study.namaz_countdown_text(), None);
+        hud_state.set_status("Study Mode Restored & Locked");
+    }
     let chat = chat::ChatEngine::new();
     let sandbox = sys_gov::SafetySandbox::new(vec![
         app_paths.data_dir.clone(),
@@ -275,6 +336,22 @@ fn run() -> Result<()> {
         .ok()
         .map(Arc::new);
     let voice_in = voice::VoiceInputController::new(grammar_terms);
+
+    // One-shot non-blocking startup sync of Piper self-test + index warmup status (0 idle polling!)
+    {
+        let hs = hud_state.clone();
+        let tts_chk = tts.clone();
+        let idx_chk = fast_index.clone();
+        let hwnd_raw = hud_hwnd as isize;
+        let _ = thread::Builder::new()
+            .name("friday-startup-sync".into())
+            .spawn(move || {
+                thread::sleep(Duration::from_millis(650));
+                hs.set_piper_repair(tts_chk.as_ref().and_then(|t| t.needs_piper_repair()));
+                hs.set_index_status(idx_chk.index_status_text());
+                post_ui(hwnd_raw, hud::WM_APP_RESULT_READY);
+            });
+    }
 
     let (obs_guard_raw, obs_rx) = observer::ForegroundObserver::install(hud_hwnd);
     let mut obs_guard = Some(obs_guard_raw);
@@ -327,6 +404,8 @@ fn run() -> Result<()> {
                             }
                             WorkerJob::RankQuery(q) => {
                                 let matches = core.launcher.rank_matches(&q, Some(&core.memory), 6);
+                                hud_state_w.set_index_status(core.fast_index.index_status_text());
+                                hud_state_w.set_piper_repair(tts_w.as_ref().and_then(|t| t.needs_piper_repair()));
                                 if let Ok(mut box_g) = inbox_w.lock() {
                                     box_g.ranked_matches = Some(matches);
                                 }
@@ -537,10 +616,13 @@ fn run() -> Result<()> {
                                     core.study.badge_text().unwrap_or_default()
                                 };
                                 hud_state_w.set_timer(timer_label);
+                                hud_state_w.set_study_locked(core.study.is_locked());
+                                hud_state_w.set_index_status(core.fast_index.index_status_text());
+                                hud_state_w.set_piper_repair(tts_w.as_ref().and_then(|t| t.needs_piper_repair()));
                                 hud_state_w.set_live_badges(
                                     core.study.badge_text(),
                                     core.study.namaz_countdown_text(),
-                                    None,
+                                    tts_w.as_ref().map(|t| t.is_muted()),
                                 );
                                 if let Some(alert) = nudge {
                                     if let Some(ref engine) = tts_w {
@@ -603,8 +685,9 @@ fn run() -> Result<()> {
                 }
                 hud::WM_EXEC_COMMAND => {
                     if let Some(cmd_text) = hud_state.take_pending_command() {
-                        if cmd_text.eq_ignore_ascii_case("quit")
-                            || cmd_text.eq_ignore_ascii_case("exit")
+                        if (cmd_text.eq_ignore_ascii_case("quit")
+                            || cmd_text.eq_ignore_ascii_case("exit"))
+                            && !hud_state.is_study_locked()
                         {
                             PostMessageW(
                                 std::ptr::null_mut(),
@@ -612,6 +695,10 @@ fn run() -> Result<()> {
                                 hud::CMD_TRAY_QUIT,
                                 0,
                             );
+                        } else if cmd_text.eq_ignore_ascii_case("quit")
+                            || cmd_text.eq_ignore_ascii_case("exit")
+                        {
+                            let _ = worker_tx.send(WorkerJob::ExecCommand("emergency unlock".into()));
                         } else {
                             let _ = worker_tx.send(WorkerJob::ExecCommand(cmd_text));
                         }
@@ -710,6 +797,18 @@ fn run() -> Result<()> {
                     hud::CMD_TRAY_VOICE_TEST => {
                         let _ = worker_tx.send(WorkerJob::ExecCommand("voice test".into()));
                     }
+                    hud::CMD_TRAY_VOICE_MUTE => {
+                        let _ = worker_tx.send(WorkerJob::ExecCommand("__toggle_tts_mute".into()));
+                    }
+                    hud::CMD_TRAY_REPAIR_VOICE => {
+                        let _ = worker_tx.send(WorkerJob::ExecCommand("__install_irish_voice".into()));
+                    }
+                    hud::CMD_TRAY_STUDY_STATS => {
+                        let _ = worker_tx.send(WorkerJob::ExecCommand("study stats".into()));
+                    }
+                    hud::CMD_TRAY_OPEN_EXPORTS => {
+                        let _ = worker_tx.send(WorkerJob::ExecCommand("__open_exports_folder".into()));
+                    }
                     hud::CMD_TRAY_TRIM_RAM => {
                         sys_gov::trim_working_set();
                         let ws = sys_gov::get_working_set_mb();
@@ -725,18 +824,22 @@ fn run() -> Result<()> {
                         hud_state.apply_outcome(hud_hwnd, out);
                     }
                     hud::CMD_TRAY_QUIT => {
-                        quitting = true;
-                        shutdown_subsystems(
-                            &mut obs_guard,
-                            &voice_in,
-                            &tts,
-                            &worker_tx,
-                            &mut worker_handle,
-                            &worker_done,
-                        );
-                        hud::remove_system_tray_icon(hud_hwnd);
-                        DestroyWindow(overlay_hwnd);
-                        DestroyWindow(hud_hwnd);
+                        if hud_state.is_study_locked() {
+                            let _ = worker_tx.send(WorkerJob::ExecCommand("emergency unlock".into()));
+                        } else {
+                            quitting = true;
+                            shutdown_subsystems(
+                                &mut obs_guard,
+                                &voice_in,
+                                &tts,
+                                &worker_tx,
+                                &mut worker_handle,
+                                &worker_done,
+                            );
+                            hud::remove_system_tray_icon(hud_hwnd);
+                            DestroyWindow(overlay_hwnd);
+                            DestroyWindow(hud_hwnd);
+                        }
                     }
                     _ => {}
                 },

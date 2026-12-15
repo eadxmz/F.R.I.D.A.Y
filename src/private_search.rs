@@ -427,6 +427,102 @@ fn fetch_searxng(base_url: &str, query: &str) -> Result<PrivateSearchReport> {
     })
 }
 
+#[derive(Debug, Clone)]
+pub struct WikiTopicDetail {
+    pub title: String,
+    pub url: String,
+    pub lead: String,
+    pub sections: Vec<(String, String)>,
+}
+
+pub fn url_encode_pub(s: &str) -> String {
+    url_encode(s)
+}
+
+pub fn fetch_url_bytes_ephemeral(url: &str, max_bytes: usize) -> Result<Vec<u8>> {
+    winhttp_get_bytes(url, max_bytes)
+}
+
+pub fn fetch_wikipedia_topic_detail(topic: &str) -> Result<WikiTopicDetail> {
+    let (resolved_title, resolved_url, summary_lead) = fetch_wikipedia_summary(topic)
+        .or_else(|_| fetch_wikipedia_opensearch(topic))?;
+
+    let api_url = format!(
+        "https://en.wikipedia.org/w/api.php?action=query&prop=extracts&explaintext=1&exsectionformat=wiki&exchars=5500&titles={}&format=json&redirects=1",
+        url_encode(&resolved_title.replace(' ', "_"))
+    );
+    let mut lead = summary_lead;
+    let mut sections: Vec<(String, String)> = Vec::new();
+
+    if let Ok(raw) = winhttp_get_text(&api_url) {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+            if let Some(pages) = v.get("query").and_then(|q| q.get("pages")).and_then(|p| p.as_object()) {
+                for (_, page) in pages {
+                    if let Some(ext) = page.get("extract").and_then(|x| x.as_str()) {
+                        let parsed = parse_wiki_plain_sections(ext);
+                        if !parsed.0.is_empty() {
+                            lead = parsed.0;
+                        }
+                        sections = parsed.1;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(WikiTopicDetail {
+        title: resolved_title,
+        url: resolved_url,
+        lead,
+        sections,
+    })
+}
+
+fn parse_wiki_plain_sections(extract: &str) -> (String, Vec<(String, String)>) {
+    let mut lead_lines = Vec::new();
+    let mut sections: Vec<(String, String)> = Vec::new();
+    let mut cur_heading: Option<String> = None;
+    let mut cur_body = Vec::new();
+
+    for raw_line in extract.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with("==") && line.ends_with("==") && line.len() > 5 {
+            if let Some(h) = cur_heading.take() {
+                let body = cur_body.join(" ");
+                if !body.is_empty() {
+                    sections.push((h, body));
+                }
+                cur_body.clear();
+            }
+            let h = line.trim_matches('=').trim().to_string();
+            let h_low = h.to_lowercase();
+            if matches!(
+                h_low.as_str(),
+                "see also" | "references" | "external links" | "further reading" | "notes"
+            ) {
+                cur_heading = None;
+            } else {
+                cur_heading = Some(h);
+            }
+        } else if let Some(ref _h) = cur_heading {
+            cur_body.push(line.to_string());
+        } else if cur_heading.is_none() && sections.is_empty() {
+            lead_lines.push(line.to_string());
+        }
+    }
+    if let Some(h) = cur_heading {
+        let body = cur_body.join(" ");
+        if !body.is_empty() {
+            sections.push((h, body));
+        }
+    }
+    (lead_lines.join(" "), sections)
+}
+
 fn fetch_wikipedia_opensearch(query: &str) -> Result<(String, String, String)> {
     let clean = query
         .trim_start_matches("what is ")
@@ -532,6 +628,11 @@ fn fetch_brave_html_fallback(query: &str) -> Result<Vec<SearchHit>> {
 // ---------------- Ephemeral WinHTTP Client (Zero Cookies, Zero Cache, No Referer) ----------------
 
 fn winhttp_get_text(url: &str) -> Result<String> {
+    let bytes = winhttp_get_bytes(url, 768 * 1024)?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+fn winhttp_get_bytes(url: &str, max_bytes: usize) -> Result<Vec<u8>> {
     let wide_url: Vec<u16> = url.encode_utf16().collect();
     let mut host_buf = [0u16; 256];
     let mut path_buf = [0u16; 2048];
@@ -629,14 +730,14 @@ fn winhttp_get_text(url: &str) -> Result<String> {
         );
 
         let mut buf = EphemeralBytes(Vec::with_capacity(16 * 1024));
-        const MAX_BYTES: usize = 768 * 1024;
+        let capped_max = max_bytes.min(8 * 1024 * 1024);
         loop {
             let mut avail = 0u32;
             if WinHttpQueryDataAvailable(req, &mut avail).is_err() || avail == 0 {
                 break;
             }
-            let to_read = (avail as usize).min(16384);
-            if buf.0.len() + to_read > MAX_BYTES {
+            let to_read = (avail as usize).min(32768);
+            if buf.0.len() + to_read > capped_max {
                 break;
             }
             let start = buf.0.len();
@@ -664,7 +765,7 @@ fn winhttp_get_text(url: &str) -> Result<String> {
         if status_code >= 400 {
             bail!("HTTP status {}", status_code);
         }
-        Ok(String::from_utf8_lossy(&buf.0).into_owned())
+        Ok(std::mem::take(&mut buf.0))
     }
 }
 

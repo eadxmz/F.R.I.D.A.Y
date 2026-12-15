@@ -7,8 +7,10 @@ pub enum Intent {
     ForgetMacro { trigger: String },
     ListLearned,
     SuggestRoutine,
+    CheatSheet,
     SolveStem { query: String },
     SolveScreen,
+    AskAiMode { query: String },
     PrivateSearch { query: String, searxng_set: Option<String> },
     AnalyzeCode { target: Option<String> },
     AnalyzeImage { target: Option<String>, reverse_web: bool },
@@ -22,6 +24,7 @@ pub enum Intent {
     AudioControl { action: String },
     NoteCommand { action: String, text: String },
     FindFiles { query: String },
+    FindInsideDocs { query: String },
     WindowManage { target: String, action: String },
     ClickTarget { spec: String },
     WorkspaceMode { mode: String },
@@ -202,6 +205,10 @@ pub fn split_compound_clauses(raw: &str) -> Vec<String> {
         || lower.starts_with("note ")
         || lower.starts_with("create ")
         || lower.starts_with("make ")
+        || lower.starts_with("write ")
+        || lower.starts_with("ask ")
+        || lower.starts_with("emergency ")
+        || lower.starts_with("set ")
         || lower.starts_with("what is ")
         || lower.starts_with("find ")
         || lower.starts_with("search ")
@@ -298,6 +305,24 @@ fn parse_single_intent(raw: &str, prev_target: Option<&str>) -> Intent {
     let cmd = strip_conversational_fillers(raw);
     let lower = cmd.to_lowercase();
 
+    // Interactive Cheat-Sheet
+    if matches!(
+        lower.as_str(),
+        "?" | "help" | "commands" | "cheat sheet" | "cheatsheet" | "what can you do?"
+    ) {
+        return Intent::CheatSheet;
+    }
+
+    // Explicit Tier-3 Google AI Mode Escalation ("ask ai mode ...", "<query> --ai")
+    if let Some(q) = strip_ci(&cmd, &lower, &["ask ai mode ", "ask google ai ", "ai mode ", "google ai "]) {
+        return Intent::AskAiMode { query: q.trim().to_string() };
+    }
+    if lower.ends_with(" --ai") && cmd.len() > 5 {
+        return Intent::AskAiMode {
+            query: cmd[..cmd.len() - 5].trim().to_string(),
+        };
+    }
+
     // Learn alias
     if let Some(rest) = lower.strip_prefix("learn ") {
         let orig_rest = &cmd[6..];
@@ -346,7 +371,14 @@ fn parse_single_intent(raw: &str, prev_target: Option<&str>) -> Intent {
     // Autonomous NEET Study Mode & Namaz Controls (must precede generic chat/workspace!)
     if matches!(
         lower.as_str(),
-        "enable study mode" | "start study mode" | "study mode on" | "study mode"
+        "enable study mode"
+            | "start study mode"
+            | "activate study mode"
+            | "start study"
+            | "study mode on"
+            | "study mode"
+            | "lock in"
+            | "lock in mode"
     ) {
         return Intent::StudyControl { action: "enable".into(), arg: String::new() };
     }
@@ -358,6 +390,30 @@ fn parse_single_intent(raw: &str, prev_target: Option<&str>) -> Intent {
     }
     if matches!(lower.as_str(), "study status" | "study log") {
         return Intent::StudyControl { action: "status".into(), arg: String::new() };
+    }
+    if matches!(lower.as_str(), "study stats" | "study analytics" | "subject stats") {
+        return Intent::StudyControl { action: "stats".into(), arg: String::new() };
+    }
+    if matches!(
+        lower.as_str(),
+        "this is my lecture" | "studying this" | "allow this window" | "allow this app" | "allow current window"
+    ) {
+        return Intent::StudyControl { action: "allow_current".into(), arg: String::new() };
+    }
+    if matches!(
+        lower.as_str(),
+        "emergency unlock" | "emergency unlock study mode" | "unlock study mode"
+    ) {
+        return Intent::StudyControl { action: "emergency_begin".into(), arg: String::new() };
+    }
+    if let Some(code) = strip_ci(&cmd, &lower, &["emergency unlock confirm "]) {
+        return Intent::StudyControl { action: "emergency_confirm".into(), arg: code.trim().into() };
+    }
+    if let Some(mins) = strip_ci(&cmd, &lower, &["set water interval ", "water interval "]) {
+        return Intent::StudyControl { action: "set_water".into(), arg: mins.trim().into() };
+    }
+    if let Some(browser) = strip_ci(&cmd, &lower, &["set default browser ", "default browser "]) {
+        return Intent::StudyControl { action: "set_browser".into(), arg: browser.trim().into() };
     }
     if matches!(
         lower.as_str(),
@@ -447,6 +503,21 @@ fn parse_single_intent(raw: &str, prev_target: Option<&str>) -> Intent {
         return Intent::SolveStem { query: cmd };
     }
 
+    // Inside-Document Content Search (MUST precede generic "search " / "find " triggers!)
+    if let Some(dq) = strip_ci(
+        &cmd,
+        &lower,
+        &[
+            "find inside ",
+            "search docs for ",
+            "search inside ",
+            "content search ",
+            "grep docs ",
+        ],
+    ) {
+        return Intent::FindInsideDocs { query: dq.trim().to_string() };
+    }
+
     // Private Search triggers
     if let Some(url) = lower.strip_prefix("set searxng ") {
         return Intent::PrivateSearch {
@@ -485,7 +556,18 @@ fn parse_single_intent(raw: &str, prev_target: Option<&str>) -> Intent {
         let q = lower.strip_prefix("search notes ").unwrap_or("").trim().to_string();
         return Intent::NoteCommand { action: "search".into(), text: q };
     }
-    if let Some(fq) = strip_ci(&cmd, &lower, &["find file ", "find files ", "locate file ", "find "]) {
+    if let Some(fq) = strip_ci(
+        &cmd,
+        &lower,
+        &[
+            "find file ",
+            "find files ",
+            "locate file ",
+            "locate ",
+            "where is ",
+            "find ",
+        ],
+    ) {
         return Intent::FindFiles { query: fq.trim().to_string() };
     }
 
@@ -706,20 +788,45 @@ fn is_artcraft_intent(lower: &str) -> bool {
     }
     for pref in [
         "create a formatted word doc about ",
+        "create a formatted word doc on ",
         "create formatted word doc about ",
         "create a word doc about ",
+        "create a word doc on ",
+        "create a word doc for ",
         "create word doc about ",
         "create a word document on ",
         "create a word document about ",
+        "create a word document for ",
         "write a formatted doc about ",
+        "write a doc about ",
+        "create a doc about ",
+        "create a doc on ",
         "create document about ",
+        "create an essay on ",
+        "write an assignment on ",
+        "create a report on ",
+        "create a proposal for ",
+        "create a proposal about ",
         "make a presentation on ",
         "make a presentation about ",
         "create a presentation on ",
         "create a presentation about ",
         "create presentation on ",
         "make slides on ",
+        "create slides on ",
         "create slides about ",
+        "create a spreadsheet on ",
+        "create a spreadsheet about ",
+        "create a spreadsheet for ",
+        "make a spreadsheet on ",
+        "make an excel sheet on ",
+        "create an excel sheet on ",
+        "create an excel file about ",
+        "create excel sheet about ",
+        "create a pdf about ",
+        "create a pdf on ",
+        "make a pdf on ",
+        "make a pdf about ",
     ] {
         if lower.starts_with(pref) {
             return true;
@@ -775,6 +882,40 @@ mod tests {
                 trigger: "morning".into(),
                 actions: "open chrome; launch spotify".into()
             }]
+        );
+    }
+
+    #[test]
+    fn test_new_intents_ai_mode_find_inside_cheatsheet_and_study() {
+        assert_eq!(parse_intent_plan("?"), vec![Intent::CheatSheet]);
+        assert_eq!(parse_intent_plan("help"), vec![Intent::CheatSheet]);
+        assert_eq!(
+            parse_intent_plan("ask ai mode derive lenz law"),
+            vec![Intent::AskAiMode { query: "derive lenz law".into() }]
+        );
+        assert_eq!(
+            parse_intent_plan("explain kirchhoff loop rule --ai"),
+            vec![Intent::AskAiMode { query: "explain kirchhoff loop rule".into() }]
+        );
+        assert_eq!(
+            parse_intent_plan("find inside photosynthesis"),
+            vec![Intent::FindInsideDocs { query: "photosynthesis".into() }]
+        );
+        assert_eq!(
+            parse_intent_plan("search docs for thermodynamics"),
+            vec![Intent::FindInsideDocs { query: "thermodynamics".into() }]
+        );
+        assert_eq!(
+            parse_intent_plan("lock in"),
+            vec![Intent::StudyControl { action: "enable".into(), arg: String::new() }]
+        );
+        assert_eq!(
+            parse_intent_plan("study stats"),
+            vec![Intent::StudyControl { action: "stats".into(), arg: String::new() }]
+        );
+        assert_eq!(
+            parse_intent_plan("emergency unlock confirm ABCD1234"),
+            vec![Intent::StudyControl { action: "emergency_confirm".into(), arg: "ABCD1234".into() }]
         );
     }
 }

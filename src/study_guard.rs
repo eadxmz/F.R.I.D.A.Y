@@ -1,5 +1,9 @@
+use anyhow::{bail, Result};
 use chrono::{Local, NaiveDate, Timelike};
-use std::collections::HashSet;
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread;
 use std::time::{Duration, Instant};
 use windows::core::Interface;
 use windows::Win32::Foundation::HWND as WIN_HWND;
@@ -9,23 +13,48 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationTextPattern, IUIAutomationValuePattern,
-    TreeScope_Descendants, UIA_ControlTypePropertyId, UIA_EditControlTypeId, UIA_TextPatternId,
-    UIA_ValuePatternId,
+    TreeScope_Descendants, UIA_ControlTypePropertyId, UIA_EditControlTypeId,
+    UIA_TabItemControlTypeId, UIA_TextPatternId, UIA_ValuePatternId,
 };
-use windows_sys::Win32::Foundation::HWND;
-use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+use windows_sys::Win32::Foundation::{BOOL, CloseHandle, HWND, INVALID_HANDLE_VALUE, LPARAM};
+use windows_sys::Win32::System::Threading::{
+    AttachThreadInput, GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW,
+    PROCESS_QUERY_LIMITED_INFORMATION,
+};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VK_CONTROL,
+    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VK_CONTROL, VK_LEFT,
+    VK_MENU,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId, IsWindow, ShowWindow,
-    SetForegroundWindow, SW_MINIMIZE, SW_RESTORE,
+    EnumWindows, GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId, IsWindow,
+    IsWindowVisible, SetForegroundWindow, ShowWindow, SW_MINIMIZE, SW_RESTORE,
 };
 
 use crate::coach::MemoryStore;
 use crate::namaz::{self, fmt_min_12h, LocationConfig, PrayerName};
 use crate::observer::ForegroundSwitchEvent;
+use crate::paths::AppPaths;
 use crate::vision_ocr;
+use crate::watchdog::StudyWatchdogSupervisor;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubjectKind {
+    Physics,
+    Chemistry,
+    Biology,
+    GeneralStudy,
+}
+
+impl SubjectKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Physics => "Physics",
+            Self::Chemistry => "Chemistry",
+            Self::Biology => "Biology",
+            Self::GeneralStudy => "General NEET",
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct StudySchedule {
@@ -40,8 +69,8 @@ pub struct StudySchedule {
 impl Default for StudySchedule {
     fn default() -> Self {
         Self {
-            start_min: 8 * 60,     // 8:00 AM
-            end_min: 22 * 60,      // 10:00 PM
+            start_min: 8 * 60,
+            end_min: 22 * 60,
             study_block_mins: 50,
             break_mins: 10,
             water_interval_mins: 45,
@@ -51,10 +80,13 @@ impl Default for StudySchedule {
 }
 
 #[derive(Debug, Clone)]
-pub struct LectureAnchor {
+pub struct ActiveLectureContext {
     pub hwnd_raw: isize,
     pub exe: String,
     pub title: String,
+    pub subject: SubjectKind,
+    #[allow(dead_code)]
+    pub chapter_keywords: Vec<String>,
 }
 
 #[allow(dead_code)]
@@ -73,6 +105,7 @@ pub enum PauseState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ForegroundKind {
     Ignored,
+    TaskMonitor(String),
     LectureAnchor,
     StudyApp,
     GoogleResearch(String),
@@ -97,12 +130,34 @@ pub struct GuardNotification {
     pub return_to_lecture: bool,
 }
 
+struct UiaProbeRequest {
+    hwnd_raw: isize,
+    exe: String,
+    title: String,
+    need_ai_sample: bool,
+}
+
+struct UiaProbeResult {
+    hwnd_raw: isize,
+    exe: String,
+    title: String,
+    url_hint: String,
+    tab_count: usize,
+    ai_sample: String,
+}
+
+pub struct EmergencyChallenge {
+    pub phrase: String,
+    pub started_at: Instant,
+}
+
 pub struct StudyModeEngine {
     pub active: bool,
     pub schedule: StudySchedule,
     pub location: LocationConfig,
     pub whitelist_terms: Vec<String>,
-    pub lecture: Option<LectureAnchor>,
+    pub default_browser_hint: String,
+    pub lecture: Option<ActiveLectureContext>,
     pub pause: Option<PauseState>,
     pub daily_studied_secs: u32,
     pub last_date: NaiveDate,
@@ -118,15 +173,25 @@ pub struct StudyModeEngine {
     pub internal_strikes: u8,
     pub last_namaz_prealert: Option<(NaiveDate, PrayerName)>,
     pub last_namaz_paused: Option<(NaiveDate, PrayerName)>,
+    pub ai_escalation_tokens: Vec<(String, Instant)>,
+    pub pending_unlock: Option<EmergencyChallenge>,
+    pub watchdog: Option<StudyWatchdogSupervisor>,
+    url_cache: Arc<Mutex<HashMap<isize, (String, String, usize, Instant)>>>,
+    uia_tx: mpsc::Sender<UiaProbeRequest>,
+    uia_rx: mpsc::Receiver<UiaProbeResult>,
 }
 
 impl StudyModeEngine {
     pub fn load_from_memory(mem: &MemoryStore) -> Self {
+        let url_cache = Arc::new(Mutex::new(HashMap::new()));
+        let (uia_tx, uia_rx) = spawn_persistent_sta_uia_worker(url_cache.clone());
+
         let mut eng = Self {
             active: false,
             schedule: StudySchedule::default(),
             location: LocationConfig::default(),
             whitelist_terms: Vec::new(),
+            default_browser_hint: "zen".into(),
             lecture: None,
             pause: None,
             daily_studied_secs: 0,
@@ -143,6 +208,12 @@ impl StudyModeEngine {
             internal_strikes: 0,
             last_namaz_prealert: None,
             last_namaz_paused: None,
+            ai_escalation_tokens: Vec::new(),
+            pending_unlock: None,
+            watchdog: None,
+            url_cache,
+            uia_tx,
+            uia_rx,
         };
 
         if let Some(loc_s) = mem.get_pref("namaz_location") {
@@ -171,6 +242,11 @@ impl StudyModeEngine {
                 eng.schedule.google_grace_mins = p[5].parse().unwrap_or(5);
             }
         }
+        if let Some(b) = mem.get_pref("default_browser") {
+            if !b.trim().is_empty() {
+                eng.default_browser_hint = b;
+            }
+        }
         if let Some(wl) = mem.get_pref("study_whitelist") {
             eng.whitelist_terms = wl
                 .split(';')
@@ -189,7 +265,13 @@ impl StudyModeEngine {
         eng
     }
 
+    pub fn is_locked(&self) -> bool {
+        self.active
+    }
+
     pub fn save_state(&self, mem: &MemoryStore) {
+        mem.set_pref("study_active", if self.active { "1" } else { "0" });
+        mem.set_pref("default_browser", &self.default_browser_hint);
         mem.set_pref(
             "namaz_location",
             &format!(
@@ -219,9 +301,12 @@ impl StudyModeEngine {
         );
     }
 
-    pub fn enable(&mut self, mem: &MemoryStore) -> Vec<String> {
+    /// Immediately snapshots ALL visible top-level windows (`EnumWindows`), bookmarks any
+    /// PW/YouTube/NCERT lecture in < 50 ms, locks process termination DACL, and spawns `friday-watchdog`.
+    pub fn enable(&mut self, mem: &MemoryStore, paths: &AppPaths) -> Vec<String> {
         self.active = true;
         self.pause = None;
+        self.pending_unlock = None;
         self.block_started = Instant::now();
         self.block_elapsed_secs = 0;
         self.last_water_at = Instant::now();
@@ -232,25 +317,153 @@ impl StudyModeEngine {
         self.ai_strikes = 0;
         self.internal_strikes = 0;
 
-        // Immediately inspect current foreground in case user already has PW/YouTube open
-        if let Some((hwnd_raw, exe, title)) = get_current_foreground_window_info() {
-            let fake = ForegroundSwitchEvent {
-                hwnd_raw,
-                app_name: exe,
-                window_title: title,
-                is_title_change: false,
-            };
-            let _ = self.on_foreground_event(&fake);
+        // Instant EnumWindows snapshot to anchor open lectures even if unfocused right now
+        self.anchor_best_open_lecture();
+
+        // Start companion self-healing watchdog + process DACL hardening
+        if self.watchdog.is_none() {
+            self.watchdog = StudyWatchdogSupervisor::start(paths);
         }
 
         self.save_state(mem);
         self.status_lines()
     }
 
-    pub fn disable(&mut self, mem: &MemoryStore) {
+    pub fn anchor_best_open_lecture(&mut self) {
+        let windows = enumerate_visible_windows();
+        for (hwnd_raw, exe, title) in windows {
+            let kind = classify_foreground(&exe, &title, "", &self.whitelist_terms, &[]);
+            if kind == ForegroundKind::LectureAnchor {
+                self.update_lecture_context(hwnd_raw, &exe, &title);
+                if is_browser_exe(&exe) {
+                    let _ = self.uia_tx.send(UiaProbeRequest {
+                        hwnd_raw,
+                        exe,
+                        title,
+                        need_ai_sample: false,
+                    });
+                }
+                return;
+            }
+        }
+        // Fallback: if a study PDF or Anki is open, bookmark it so focus restoration always has a target
+        if let Some((hwnd_raw, exe, title)) = get_current_foreground_window_info() {
+            let kind = classify_foreground(&exe, &title, "", &self.whitelist_terms, &[]);
+            if matches!(kind, ForegroundKind::StudyApp) {
+                self.update_lecture_context(hwnd_raw, &exe, &title);
+            }
+        }
+    }
+
+    fn update_lecture_context(&mut self, hwnd_raw: isize, exe: &str, title: &str) {
+        let (subject, chapter_keywords) = detect_subject_and_keywords(title);
+        self.lecture = Some(ActiveLectureContext {
+            hwnd_raw,
+            exe: exe.to_string(),
+            title: title.to_string(),
+            subject,
+            chapter_keywords,
+        });
+    }
+
+    pub fn disable_legitimately(&mut self, mem: &MemoryStore) {
         self.active = false;
         self.pause = None;
+        self.pending_unlock = None;
+        if let Some(mut wd) = self.watchdog.take() {
+            wd.stop_cleanly();
+        }
         self.save_state(mem);
+    }
+
+    /// Generates a 24-char random alphanumeric challenge and starts the 45-second cool-off.
+    pub fn begin_emergency_unlock(&mut self) -> (String, Vec<String>) {
+        if !self.active {
+            return (
+                "Study Mode is not active.".into(),
+                vec!["Study Mode is already unlocked.".into()],
+            );
+        }
+        let phrase = generate_24char_challenge();
+        self.pending_unlock = Some(EmergencyChallenge {
+            phrase: phrase.clone(),
+            started_at: Instant::now(),
+        });
+        let lines = vec![
+            "ANTI-BYPASS SAFEGUARD ACTIVE (Mandatory 45s wait + 24-character verification)".into(),
+            format!("Step 1: Wait 45 seconds before confirming."),
+            format!("Step 2: Run: emergency unlock confirm {}", phrase),
+        ];
+        (
+            format!("Emergency challenge generated (wait 45s): {}", phrase),
+            lines,
+        )
+    }
+
+    pub fn complete_emergency_unlock(
+        &mut self,
+        typed_code: &str,
+        mem: &MemoryStore,
+    ) -> Result<String> {
+        if !self.active {
+            return Ok("Study Mode is already off.".into());
+        }
+        let Some(ref chal) = self.pending_unlock else {
+            bail!("Run 'emergency unlock study mode' first to obtain your 24-character challenge.");
+        };
+        let elapsed = chal.started_at.elapsed().as_secs();
+        if elapsed < 45 {
+            bail!(
+                "Cool-off period active: {} seconds remaining before emergency unlock is allowed.",
+                45 - elapsed
+            );
+        }
+        if typed_code.trim() != chal.phrase {
+            bail!("24-character verification phrase did not match cleanly.");
+        }
+        self.disable_legitimately(mem);
+        Ok("Emergency verification passed. Study Mode unlocked, DACL restored, and watchdog exited cleanly.".into())
+    }
+
+    pub fn register_ai_escalation(&mut self, query: &str) {
+        let now = Instant::now();
+        self.ai_escalation_tokens
+            .retain(|(_, exp)| *exp > now);
+        for tok in query
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| w.len() >= 3)
+            .take(8)
+        {
+            self.ai_escalation_tokens
+                .push((tok.to_lowercase(), now + Duration::from_secs(600)));
+        }
+        self.ai_escalation_tokens
+            .push(("udm=50".into(), now + Duration::from_secs(600)));
+    }
+
+    pub fn allow_current_foreground(&mut self, mem: &MemoryStore) -> String {
+        if let Some((hwnd_raw, exe, title)) = get_current_foreground_window_info() {
+            let (subj, kws) = detect_subject_and_keywords(&title);
+            for kw in &kws {
+                if !self.whitelist_terms.contains(kw) {
+                    self.whitelist_terms.push(kw.clone());
+                }
+            }
+            self.lecture = Some(ActiveLectureContext {
+                hwnd_raw,
+                exe,
+                title: title.clone(),
+                subject: subj,
+                chapter_keywords: kws,
+            });
+            self.save_state(mem);
+            return format!(
+                "Anchored active {} session: '{}'.",
+                subj.label(),
+                title.chars().take(64).collect::<String>()
+            );
+        }
+        "No active window detected to anchor.".into()
     }
 
     pub fn set_schedule(&mut self, start_min: u32, end_min: u32, mem: &MemoryStore) -> String {
@@ -263,6 +476,16 @@ impl StudyModeEngine {
             fmt_min_12h(self.schedule.end_min),
             self.schedule.study_block_mins,
             self.schedule.break_mins,
+            self.schedule.water_interval_mins
+        )
+    }
+
+    pub fn set_water_interval(&mut self, mins: u32, mem: &MemoryStore) -> String {
+        self.schedule.water_interval_mins = mins.clamp(10, 180);
+        self.last_water_at = Instant::now();
+        self.save_state(mem);
+        format!(
+            "Hydration reminder interval set to every {} minutes.",
             self.schedule.water_interval_mins
         )
     }
@@ -286,7 +509,7 @@ impl StudyModeEngine {
     pub fn allow_term(&mut self, term: &str, mem: &MemoryStore) -> String {
         let low = term.trim().to_lowercase();
         if !low.is_empty() && !self.whitelist_terms.contains(&low) {
-            self.whitelist_terms.push(low.clone());
+            self.whitelist_terms.push(low);
             self.save_state(mem);
         }
         format!("Added '{}' to Study Mode allowed topics.", term.trim())
@@ -337,12 +560,17 @@ impl StudyModeEngine {
             None => {
                 let rem_secs = (self.schedule.study_block_mins * 60)
                     .saturating_sub(self.block_elapsed_secs);
-                let lec = self
+                let subj = self
                     .lecture
                     .as_ref()
-                    .map(|l| if l.title.to_lowercase().contains("wallah") || l.title.to_lowercase().contains("pw") { "PW" } else { "LEC" })
+                    .map(|l| match l.subject {
+                        SubjectKind::Physics => "PHY",
+                        SubjectKind::Chemistry => "CHEM",
+                        SubjectKind::Biology => "BIO",
+                        SubjectKind::GeneralStudy => "STUDY",
+                    })
                     .unwrap_or("STUDY");
-                Some(format!("{} {:02}:{:02}", lec, rem_secs / 60, rem_secs % 60))
+                Some(format!("{} {:02}:{:02}", subj, rem_secs / 60, rem_secs % 60))
             }
         }
     }
@@ -368,8 +596,9 @@ impl StudyModeEngine {
         let in_sched = is_within_schedule(now_min, self.schedule.start_min, self.schedule.end_min);
         let mut v = vec![
             format!(
-                "Study Mode: {} (Schedule {} -> {}, currently {})",
-                if self.active { "ACTIVE" } else { "OFF" },
+                "Study Mode: {} ({} | Schedule {} -> {}, currently {})",
+                if self.active { "LOCKED ACTIVE" } else { "OFF" },
+                if self.active { "Watchdog + Quit Lock ON" } else { "Unlocked" },
                 fmt_min_12h(self.schedule.start_min),
                 fmt_min_12h(self.schedule.end_min),
                 if in_sched { "in window" } else { "outside window" }
@@ -382,10 +611,10 @@ impl StudyModeEngine {
                 self.schedule.water_interval_mins
             ),
             format!(
-                "Bookmarked lecture: {}",
+                "Active Lecture: {}",
                 self.lecture
                     .as_ref()
-                    .map(|l| format!("{} ({})", l.title, l.exe))
+                    .map(|l| format!("[{}] {} ({})", l.subject.label(), l.title, l.exe))
                     .unwrap_or_else(|| "None yet — open PW or a YouTube lecture tab".into())
             ),
             format!(
@@ -396,13 +625,11 @@ impl StudyModeEngine {
             ),
         ];
         if !self.whitelist_terms.is_empty() {
-            v.push(format!("Allowed custom topics: {}", self.whitelist_terms.join(", ")));
+            v.push(format!("Allowed topics: {}", self.whitelist_terms.join(", ")));
         }
         v
     }
 
-    /// Evaluates internal queries typed/spoken into F.R.I.D.A.Y. while Study Mode is active.
-    /// Strike 1 -> gentle warning; Strike 2 -> intervention + return to lecture.
     pub fn check_internal_query(
         &mut self,
         query: &str,
@@ -419,7 +646,7 @@ impl StudyModeEngine {
         }
         self.internal_strikes = self.internal_strikes.saturating_add(1);
         if self.internal_strikes == 1 {
-            let msg = "Hey, NEET is coming up—let's save casual banter for break time and stick to your studies or equations.".to_string();
+            let msg = "Hey, NEET is coming up—save casual banter for break time and stick to your studies or equations.".to_string();
             Some(GuardNotification {
                 status_line: "Study Guard (Strike 1/2): Off-topic warning".into(),
                 spoken_alert: Some(msg.clone()),
@@ -430,7 +657,7 @@ impl StudyModeEngine {
         } else {
             self.internal_strikes = 0;
             let _ = self.focus_lecture();
-            let msg = "That's enough off-topic chatter—closing this tangent and taking you right back to your lecture.".to_string();
+            let msg = "Enough off-topic chatter—collapsing F.R.I.D.A.Y. and returning you directly to your lecture.".to_string();
             Some(GuardNotification {
                 status_line: "Returned to active lecture".into(),
                 spoken_alert: Some(msg.clone()),
@@ -441,33 +668,85 @@ impl StudyModeEngine {
         }
     }
 
-    /// Event-driven foreground switch / browser tab change handler (0% idle CPU).
+    /// Two-Tier Instant Foreground Handler:
+    /// Tier 1 Fast Path evaluates title + exe + cached URL in < 0.1 ms.
+    /// Tier 2 Asynchronous Persistent STA UIA inspects browser URL bar & AI prompt box cleanly.
     pub fn on_foreground_event(&mut self, ev: &ForegroundSwitchEvent) -> Option<GuardNotification> {
         if !self.active || self.pause.is_some() {
             return None;
         }
 
+        let now = Instant::now();
+        self.ai_escalation_tokens.retain(|(_, exp)| *exp > now);
+        let esc_terms: Vec<String> = self
+            .ai_escalation_tokens
+            .iter()
+            .map(|(t, _)| t.clone())
+            .collect();
+
+        let (cached_url, cached_tabs) = self
+            .url_cache
+            .lock()
+            .ok()
+            .and_then(|c| {
+                c.get(&ev.hwnd_raw).and_then(|(t, u, tabs, ts)| {
+                    (t == &ev.window_title && ts.elapsed() < Duration::from_secs(4))
+                        .then_some((u.clone(), *tabs))
+                })
+            })
+            .unwrap_or_else(|| (String::new(), 2));
+
         let is_browser = is_browser_exe(&ev.app_name);
-        let url_hint = if is_browser {
-            read_browser_address_bar(ev.hwnd_raw).unwrap_or_default()
-        } else {
-            String::new()
-        };
+        if is_browser || is_ai_exe(&ev.app_name) {
+            let _ = self.uia_tx.send(UiaProbeRequest {
+                hwnd_raw: ev.hwnd_raw,
+                exe: ev.app_name.clone(),
+                title: ev.window_title.clone(),
+                need_ai_sample: detect_external_ai_tool(&ev.app_name, &ev.window_title.to_lowercase(), &cached_url).is_some(),
+            });
+        }
 
         let kind = classify_foreground(
             &ev.app_name,
             &ev.window_title,
-            &url_hint,
+            &cached_url,
             &self.whitelist_terms,
+            &esc_terms,
         );
+        self.evaluate_foreground_kind(ev.hwnd_raw, &ev.app_name, &ev.window_title, &cached_url, cached_tabs, kind, &esc_terms)
+    }
 
+    #[allow(clippy::too_many_arguments)]
+    fn evaluate_foreground_kind(
+        &mut self,
+        hwnd_raw: isize,
+        exe: &str,
+        title: &str,
+        url_hint: &str,
+        tab_count: usize,
+        kind: ForegroundKind,
+        esc_terms: &[String],
+    ) -> Option<GuardNotification> {
         match kind {
+            ForegroundKind::TaskMonitor(proc_name) => {
+                unsafe {
+                    ShowWindow(hwnd_raw as HWND, SW_MINIMIZE);
+                }
+                let _ = self.focus_lecture();
+                let msg = format!(
+                    "Nice try—{} is locked during Study Mode. Get back to your NEET lecture!",
+                    proc_name
+                );
+                Some(GuardNotification {
+                    status_line: format!("Task monitor ({}) blocked — Study Lock active", proc_name),
+                    spoken_alert: Some(msg.clone()),
+                    drawer_title: Some("Study Mode Tamper Protection".into()),
+                    drawer_lines: vec![msg],
+                    return_to_lecture: true,
+                })
+            }
             ForegroundKind::LectureAnchor => {
-                self.lecture = Some(LectureAnchor {
-                    hwnd_raw: ev.hwnd_raw,
-                    exe: ev.app_name.clone(),
-                    title: ev.window_title.clone(),
-                });
+                self.update_lecture_context(hwnd_raw, exe, title);
                 self.google_started = None;
                 self.google_reminded = false;
                 self.ai_session_started = None;
@@ -493,10 +772,14 @@ impl StudyModeEngine {
                     self.ai_reminded = false;
                 }
                 let text_to_score = if sample_text.trim().is_empty() {
-                    format!("{} {}", ev.window_title, url_hint)
+                    format!("{} {}", title, url_hint)
                 } else {
                     sample_text
                 };
+                if esc_terms.iter().any(|t| text_to_score.to_lowercase().contains(t)) {
+                    self.ai_strikes = 0;
+                    return None;
+                }
                 let h = quick_hash(&text_to_score);
                 if h != self.last_ai_hash && !text_to_score.trim().is_empty() {
                     self.last_ai_hash = h;
@@ -506,7 +789,7 @@ impl StudyModeEngine {
                         self.ai_strikes = self.ai_strikes.saturating_add(1);
                         if self.ai_strikes == 1 {
                             let msg = format!(
-                                "Hey, you're going off-topic in {} ({})—NEET is approaching. Stick to equations and study topics or head back to your lecture.",
+                                "You're going off-topic in {} ({}) — NEET is coming up. Stick to study doubts or head back to your lecture.",
                                 tool_name, reason
                             );
                             return Some(GuardNotification {
@@ -518,20 +801,20 @@ impl StudyModeEngine {
                             });
                         } else {
                             self.ai_strikes = 0;
-                            if is_browser {
-                                send_ctrl_w_to_active_tab();
+                            if is_browser_exe(exe) {
+                                safe_close_or_deflect_browser_tab(hwnd_raw, tab_count);
                             } else {
                                 unsafe {
-                                    ShowWindow(ev.hwnd_raw as HWND, SW_MINIMIZE);
+                                    ShowWindow(hwnd_raw as HWND, SW_MINIMIZE);
                                 }
                             }
                             let _ = self.focus_lecture();
                             let msg = format!(
-                                "Continued off-topic conversation in {}—closed distraction and returning you to your lecture.",
+                                "Continued off-topic conversation in {} — closed distraction and returning you to your lecture.",
                                 tool_name
                             );
                             return Some(GuardNotification {
-                                status_line: format!("Closed off-topic {} tab -> back to lecture", tool_name),
+                                status_line: format!("Closed off-topic {} -> back to lecture", tool_name),
                                 spoken_alert: Some(msg.clone()),
                                 drawer_title: Some("Returned to Lecture".into()),
                                 drawer_lines: vec![msg],
@@ -548,10 +831,10 @@ impl StudyModeEngine {
                 None
             }
             ForegroundKind::DistractionBrowser(reason) => {
-                send_ctrl_w_to_active_tab();
+                safe_close_or_deflect_browser_tab(hwnd_raw, tab_count);
                 let _ = self.focus_lecture();
                 let msg = format!(
-                    "Closed distracting browser tab ({}). Back to your NEET lecture!",
+                    "Closed distracting tab ({}). Getting you right back to your NEET lecture!",
                     reason
                 );
                 Some(GuardNotification {
@@ -564,11 +847,11 @@ impl StudyModeEngine {
             }
             ForegroundKind::DistractionApp(reason) => {
                 unsafe {
-                    ShowWindow(ev.hwnd_raw as HWND, SW_MINIMIZE);
+                    ShowWindow(hwnd_raw as HWND, SW_MINIMIZE);
                 }
                 let _ = self.focus_lecture();
                 let msg = format!(
-                    "Minimized distracting app ({}). Let's stay locked in on your studies!",
+                    "Minimized distracting app ({}). Stay locked in on your studies!",
                     reason
                 );
                 Some(GuardNotification {
@@ -582,8 +865,8 @@ impl StudyModeEngine {
         }
     }
 
-    /// 1-second tick while Study Mode is active: runs timers, hydration, Namaz pre-alerts & auto-pause,
-    /// Google Research expiry, and active External AI re-checking.
+    /// 1-second tick while Study Mode is active: drains async STA UIA results (< 150 ms response),
+    /// tracks analytics, Namaz auto-pause, hydration, breaks, and Google grace timer.
     pub fn tick(&mut self, mem: &MemoryStore) -> Option<GuardNotification> {
         if !self.active {
             return None;
@@ -591,17 +874,82 @@ impl StudyModeEngine {
 
         let now = Local::now();
         let today = now.date_naive();
+        let today_str = today.format("%Y-%m-%d").to_string();
         if today != self.last_date {
             self.last_date = today;
             self.daily_studied_secs = 0;
         }
         let now_min = now.hour() * 60 + now.minute();
         let now_epoch = now.timestamp();
+        let subj_name = self
+            .lecture
+            .as_ref()
+            .map(|l| l.subject.label())
+            .unwrap_or("General NEET");
+
+        // Drain async STA UIA probe results (never stalls UI or worker!)
+        let esc_terms: Vec<String> = self
+            .ai_escalation_tokens
+            .iter()
+            .filter(|(_, exp)| *exp > Instant::now())
+            .map(|(t, _)| t.clone())
+            .collect();
+        while let Ok(res) = self.uia_rx.try_recv() {
+            if self.pause.is_none() {
+                if !res.ai_sample.trim().is_empty() {
+                    if let Some(tool) = detect_external_ai_tool(
+                        &res.exe.to_lowercase(),
+                        &res.title.to_lowercase(),
+                        &res.url_hint.to_lowercase(),
+                    ) {
+                        if let Some(note) = self.evaluate_foreground_kind(
+                            res.hwnd_raw,
+                            &res.exe,
+                            &res.title,
+                            &res.url_hint,
+                            res.tab_count,
+                            ForegroundKind::ExternalAi {
+                                tool_name: tool,
+                                sample_text: res.ai_sample,
+                            },
+                            &esc_terms,
+                        ) {
+                            mem.record_study_analytics(&today_str, subj_name, 0, 1, 0, 0);
+                            return Some(note);
+                        }
+                    }
+                } else {
+                    let kind = classify_foreground(
+                        &res.exe,
+                        &res.title,
+                        &res.url_hint,
+                        &self.whitelist_terms,
+                        &esc_terms,
+                    );
+                    if matches!(
+                        kind,
+                        ForegroundKind::DistractionBrowser(_) | ForegroundKind::DistractionApp(_)
+                    ) {
+                        if let Some(note) = self.evaluate_foreground_kind(
+                            res.hwnd_raw,
+                            &res.exe,
+                            &res.title,
+                            &res.url_hint,
+                            res.tab_count,
+                            kind,
+                            &esc_terms,
+                        ) {
+                            mem.record_study_analytics(&today_str, subj_name, 0, 1, 0, 0);
+                            return Some(note);
+                        }
+                    }
+                }
+            }
+        }
 
         // 1. Offline Shia Ithna Ashari (Jafari) Namaz Check
         let pt = namaz::compute_jafari_times(today, &self.location);
         for (prayer, p_min) in pt.obligatory_slots() {
-            // 5 minutes pre-Azan alert
             if p_min >= 5 && now_min == p_min - 5 && self.last_namaz_prealert != Some((today, prayer)) {
                 self.last_namaz_prealert = Some((today, prayer));
                 let msg = format!(
@@ -617,7 +965,6 @@ impl StudyModeEngine {
                 });
             }
 
-            // Exact Azan time -> Auto-pause (minimum 45m afternoon lunch window for Dhuhr)
             if (now_min == p_min || now_min == p_min + 1)
                 && self.last_namaz_paused != Some((today, prayer))
             {
@@ -630,6 +977,7 @@ impl StudyModeEngine {
                     min_until_epoch: now_epoch + min_pause_secs,
                     is_afternoon_lunch: afternoon,
                 });
+                mem.record_study_analytics(&today_str, subj_name, 0, 0, 0, 1);
                 self.save_state(mem);
                 let msg = if afternoon {
                     format!(
@@ -659,12 +1007,7 @@ impl StudyModeEngine {
         // Check active pause window
         if let Some(ref pause_state) = self.pause.clone() {
             match pause_state {
-                PauseState::Namaz { min_until_epoch, .. } => {
-                    // Stay paused cleanly without nagging during the 45m lunch / namaz window
-                    let _ = min_until_epoch;
-                    return None;
-                }
-                PauseState::Manual => return None,
+                PauseState::Namaz { .. } | PauseState::Manual => return None,
                 PauseState::Break => {
                     self.block_elapsed_secs += 1;
                     if self.block_elapsed_secs >= self.schedule.break_mins * 60 {
@@ -685,17 +1028,19 @@ impl StudyModeEngine {
             }
         }
 
-        // 2. Active Study Accounting + Hydration Reminder + Break Transition
+        // 2. Study Accounting + Hydration Reminder + Break Transition
         if is_within_schedule(now_min, self.schedule.start_min, self.schedule.end_min) {
             self.daily_studied_secs += 1;
             self.block_elapsed_secs += 1;
             if self.daily_studied_secs % 60 == 0 {
+                mem.record_study_analytics(&today_str, subj_name, 60, 0, 0, 0);
                 self.save_state(mem);
             }
         }
 
         if self.last_water_at.elapsed() >= Duration::from_secs(self.schedule.water_interval_mins as u64 * 60) {
             self.last_water_at = Instant::now();
+            mem.record_study_analytics(&today_str, subj_name, 0, 0, 1, 0);
             let msg = "Hydration check! Drink a glass of water before your next numerical.";
             return Some(GuardNotification {
                 status_line: "Hydration Reminder: Drink Water".into(),
@@ -723,7 +1068,7 @@ impl StudyModeEngine {
             });
         }
 
-        // 3. Google Research 5-minute Grace Period Check
+        // 3. Google Research Grace Check
         if let Some(started) = self.google_started {
             if !self.google_reminded
                 && started.elapsed() >= Duration::from_secs(self.schedule.google_grace_mins as u64 * 60)
@@ -743,26 +1088,18 @@ impl StudyModeEngine {
             }
         }
 
-        // 4. Periodic check when user stays on an External AI tool (every 4 ticks inspect prompt text)
-        if let Some((hwnd_raw, exe, title)) = get_current_foreground_window_info() {
-            if self.daily_studied_secs % 4 == 0 && (is_browser_exe(&exe) || is_ai_exe(&exe)) {
-                let url_hint = if is_browser_exe(&exe) {
-                    read_browser_address_bar(hwnd_raw).unwrap_or_default()
-                } else {
-                    String::new()
-                };
-                if let Some(tool_name) = detect_external_ai_tool(&exe, &title, &url_hint) {
-                    let sample = read_external_ai_prompt_and_chat(hwnd_raw);
-                    let fake = ForegroundSwitchEvent {
+        // 4. Async AI prompt poll every 4 ticks when user stays inside external AI tab
+        if self.daily_studied_secs % 4 == 0 {
+            if let Some((hwnd_raw, exe, title)) = get_current_foreground_window_info() {
+                let low_e = exe.to_lowercase();
+                let low_t = title.to_lowercase();
+                if detect_external_ai_tool(&low_e, &low_t, "").is_some() {
+                    let _ = self.uia_tx.send(UiaProbeRequest {
                         hwnd_raw,
-                        app_name: exe,
-                        window_title: title,
-                        is_title_change: true,
-                    };
-                    if let Some(note) = self.on_foreground_event(&fake) {
-                        return Some(note);
-                    }
-                    let _ = (tool_name, sample);
+                        exe,
+                        title,
+                        need_ai_sample: true,
+                    });
                 }
             }
         }
@@ -778,9 +1115,51 @@ pub fn is_within_schedule(now_min: u32, start_min: u32, end_min: u32) -> bool {
     if start_min < end_min {
         now_min >= start_min && now_min < end_min
     } else {
-        // Overnight / wrap-around daily window e.g. 8:00 AM -> 6:00 AM next day
         now_min >= start_min || now_min < end_min
     }
+}
+
+pub fn detect_subject_and_keywords(title: &str) -> (SubjectKind, Vec<String>) {
+    let low = title.to_lowercase();
+    let phy_kw = [
+        "physics", "kinematics", "mechanics", "nlm", "friction", "rotation", "gravitation",
+        "electrostatics", "capacitor", "magnetism", "optics", "lens", "ydse", "doppler", "bohr",
+        "photoelectric", "work energy", "thermodynamics", "alakh",
+    ];
+    let chem_kw = [
+        "chemistry", "organic", "inorganic", "molarity", "molality", "stoichiometry",
+        "equilibrium", "nernst", "faraday", "aldol", "cannizzaro", "sandmeyer", "cft",
+        "coordination", "hybridization", "periodic", "electrochemistry", "pankaj",
+    ];
+    let bio_kw = [
+        "biology", "botany", "zoology", "ncert", "glycolysis", "krebs", "calvin", "rubisco",
+        "operon", "pcr", "nephron", "cardiac", "genetics", "mendel", "evolution", "ecology",
+        "reproduction", "physiology", "tarun",
+    ];
+
+    let p_hits = phy_kw.iter().filter(|k| low.contains(*k)).count();
+    let c_hits = chem_kw.iter().filter(|k| low.contains(*k)).count();
+    let b_hits = bio_kw.iter().filter(|k| low.contains(*k)).count();
+
+    let subj = if p_hits >= c_hits && p_hits >= b_hits && p_hits > 0 {
+        SubjectKind::Physics
+    } else if c_hits >= p_hits && c_hits >= b_hits && c_hits > 0 {
+        SubjectKind::Chemistry
+    } else if b_hits > 0 {
+        SubjectKind::Biology
+    } else {
+        SubjectKind::GeneralStudy
+    };
+
+    let stop = ["youtube", "physics", "wallah", "watch", "lecture", "class", "part", "shot", "neet", "2026", "2027"];
+    let kws: Vec<String> = low
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.len() >= 4 && !stop.contains(w))
+        .take(6)
+        .map(String::from)
+        .collect();
+
+    (subj, kws)
 }
 
 pub fn classify_foreground(
@@ -788,6 +1167,7 @@ pub fn classify_foreground(
     title: &str,
     url_hint: &str,
     whitelist: &[String],
+    escalation_tokens: &[String],
 ) -> ForegroundKind {
     let el = exe.to_lowercase();
     let tl = title.to_lowercase();
@@ -796,13 +1176,35 @@ pub fn classify_foreground(
 
     if matches!(
         el.as_str(),
-        "friday.exe" | "explorer.exe" | "systemsettings.exe" | "shellexperiencehost.exe"
+        "friday.exe"
+            | "friday-watchdog.exe"
+            | "explorer.exe"
+            | "systemsettings.exe"
+            | "shellexperiencehost.exe"
     ) || tl.trim().is_empty()
     {
         return ForegroundKind::Ignored;
     }
 
-    // User custom whitelist always overrides
+    // Active Task Manager / kill utility guard
+    if matches!(
+        el.as_str(),
+        "taskmgr.exe" | "procexp.exe" | "procexp64.exe" | "processhacker.exe"
+    ) || tl.contains("task manager")
+        || ((el == "cmd.exe" || el == "powershell.exe" || el == "wt.exe")
+            && (tl.contains("taskkill") && tl.contains("friday")))
+    {
+        return ForegroundKind::TaskMonitor(exe.trim_end_matches(".exe").to_string());
+    }
+
+    // F.R.I.D.A.Y. Tier-3 escalated AI search handshake
+    if !escalation_tokens.is_empty()
+        && escalation_tokens.iter().any(|t| combined.contains(t))
+        && (ul.contains("udm=50") || tl.contains("google") || tl.contains("ai mode"))
+    {
+        return ForegroundKind::LectureAnchor;
+    }
+
     if whitelist.iter().any(|w| combined.contains(w)) {
         if is_browser_exe(&el) && (combined.contains("youtube") || combined.contains("pw")) {
             return ForegroundKind::LectureAnchor;
@@ -810,17 +1212,15 @@ pub fn classify_foreground(
         return ForegroundKind::StudyApp;
     }
 
-    // 1. Cross-App External AI Tools (allow for equations/study, police off-topic!)
+    // 1. Cross-App External AI Tools
     if let Some(tool_name) = detect_external_ai_tool(&el, &tl, &ul) {
-        let hwnd = unsafe { GetForegroundWindow() } as isize;
-        let sample = read_external_ai_prompt_and_chat(hwnd);
         return ForegroundKind::ExternalAi {
             tool_name,
-            sample_text: sample,
+            sample_text: String::new(),
         };
     }
 
-    // 2. Lecture Anchor: Physics Wallah (`pw.live`) or Study-topic YouTube lecture
+    // 2. Lecture Anchor: Physics Wallah or Study-relevant YouTube
     if ul.contains("pw.live") || tl.contains("physics wallah") || tl.contains("pw skills") || tl.contains("pw ") {
         return ForegroundKind::LectureAnchor;
     }
@@ -837,7 +1237,7 @@ pub fn classify_foreground(
         return ForegroundKind::DistractionBrowser("Non-study YouTube video".into());
     }
 
-    // 3. Google Search Research Grace Period
+    // 3. Google Research Grace Period
     if (ul.contains("google.") || tl.contains("- google search"))
         && !ul.contains("udm=50")
         && !tl.contains("ai mode")
@@ -845,31 +1245,11 @@ pub fn classify_foreground(
         return ForegroundKind::GoogleResearch(title.to_string());
     }
 
-    // 4. Dedicated Study / Productivity Apps
-    if matches!(
-        el.as_str(),
-        "wordcraft.exe"
-            | "pdfcraft.exe"
-            | "deckcraft.exe"
-            | "gridcraft.exe"
-            | "anki.exe"
-            | "obsidian.exe"
-            | "onenote.exe"
-            | "acrobat.exe"
-            | "sumatrapdf.exe"
-            | "code.exe"
-            | "wt.exe"
-    ) || tl.contains(".pdf")
-        || tl.contains("ncert")
-        || tl.contains("neet")
-        || tl.contains("jee")
-    {
-        return ForegroundKind::StudyApp;
-    }
-
-    // 5. Known Distraction Apps & Browser Sites
+    // 4. Dedicated Study / Productivity Apps (strictly distinguish distracting sites in browser!)
     if is_browser_exe(&el) {
         for bad in [
+            "github.com",
+            "github",
             "reddit",
             "instagram",
             "twitter",
@@ -889,14 +1269,37 @@ pub fn classify_foreground(
                 return ForegroundKind::DistractionBrowser(bad.to_string());
             }
         }
-        // Generic unknown browser page: only treat as study if title matches study terms
-        if matches!(
-            classify_study_relevance(&tl, whitelist),
-            RelevanceVerdict::StudyRelevant | RelevanceVerdict::Neutral
-        ) {
+        if tl.contains(".pdf")
+            || matches!(
+                classify_study_relevance(&tl, whitelist),
+                RelevanceVerdict::StudyRelevant
+            )
+        {
             return ForegroundKind::StudyApp;
         }
-        return ForegroundKind::DistractionBrowser("Distracting site".into());
+        if matches!(classify_study_relevance(&tl, whitelist), RelevanceVerdict::OffTopic(r) if !r.is_empty()) {
+            return ForegroundKind::DistractionBrowser("Distracting site".into());
+        }
+        return ForegroundKind::StudyApp;
+    }
+
+    if matches!(
+        el.as_str(),
+        "wordcraft.exe"
+            | "pdfcraft.exe"
+            | "deckcraft.exe"
+            | "gridcraft.exe"
+            | "anki.exe"
+            | "obsidian.exe"
+            | "onenote.exe"
+            | "acrobat.exe"
+            | "sumatrapdf.exe"
+    ) || tl.contains(".pdf")
+        || tl.contains("ncert")
+        || tl.contains("neet")
+        || tl.contains("jee")
+    {
+        return ForegroundKind::StudyApp;
     }
 
     for bad_exe in [
@@ -909,6 +1312,7 @@ pub fn classify_foreground(
         "riotclientservices.exe",
         "telegram.exe",
         "whatsapp.exe",
+        "code.exe",
     ] {
         if el == bad_exe {
             return ForegroundKind::DistractionApp(bad_exe.trim_end_matches(".exe").into());
@@ -968,13 +1372,14 @@ pub fn classify_study_relevance(text: &str, whitelist: &[String]) -> RelevanceVe
         "logarithm", "trigonometry", "vector", "probability", "reaction", "catalyst", "isomer",
         "study", "notes", "pomodoro", "namaz", "prayer", "fajr", "dhuhr", "maghrib", "isha",
         "water", "hydration", "im back", "i am back", "volume", "pause", "skip intro", "quiz",
+        "emergency unlock",
     ];
     let distraction_terms = [
         "joke", "roast", "meme", "memes", "gossip", "movie", "trailer", "song", "lyrics",
         "anime", "crunchyroll", "gaming", "gameplay", "valorant", "minecraft", "gta", "fortnite",
         "storytime", "write a story", "play a game", "riddle", "horoscope", "astrology",
         "cricket score", "ipl score", "netflix", "funny video", "prank", "vlog", "tiktok",
-        "reels", "shorts", "smash", "dating", "girlfriend", "who won", "celebrity",
+        "reels", "shorts", "smash", "dating", "girlfriend", "who won", "celebrity", "music video",
     ];
 
     let mut study_score = 0i32;
@@ -993,7 +1398,6 @@ pub fn classify_study_relevance(text: &str, whitelist: &[String]) -> RelevanceVe
         }
     }
 
-    // Equation/math structure boosts study relevance cleanly
     let has_digit = low.chars().any(|c| c.is_ascii_digit());
     let has_math_sym = low
         .chars()
@@ -1014,166 +1418,213 @@ pub fn classify_study_relevance(text: &str, whitelist: &[String]) -> RelevanceVe
 fn is_browser_exe(exe_low: &str) -> bool {
     matches!(
         exe_low,
-        "zen.exe" | "chrome.exe" | "msedge.exe" | "firefox.exe" | "brave.exe" | "opera.exe"
+        "zen.exe" | "chrome.exe" | "msedge.exe" | "firefox.exe" | "brave.exe" | "opera.exe" | "vivaldi.exe"
     )
 }
 
 fn is_ai_exe(exe_low: &str) -> bool {
-    matches!(
-        exe_low,
-        "antigravity.exe" | "chatgpt.exe" | "claude.exe" | "copilot.exe"
-    )
+    matches!(exe_low, "chatgpt.exe" | "claude.exe" | "antigravity.exe" | "copilot.exe")
 }
 
-fn get_current_foreground_window_info() -> Option<(isize, String, String)> {
+fn enumerate_visible_windows() -> Vec<(isize, String, String)> {
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        if IsWindowVisible(hwnd) == 0 {
+            return 1;
+        }
+        let mut tbuf = [0u16; 256];
+        let tlen = GetWindowTextW(hwnd, tbuf.as_mut_ptr(), tbuf.len() as i32);
+        if tlen <= 2 {
+            return 1;
+        }
+        let title = String::from_utf16_lossy(&tbuf[..tlen as usize]);
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid == 0 || pid == std::process::id() {
+            return 1;
+        }
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() || h == INVALID_HANDLE_VALUE {
+            return 1;
+        }
+        let mut pbuf = [0u16; 520];
+        let mut sz = pbuf.len() as u32;
+        let ok = QueryFullProcessImageNameW(h, 0, pbuf.as_mut_ptr(), &mut sz);
+        CloseHandle(h);
+        if ok != 0 && sz > 0 {
+            let exe = Path::new(&String::from_utf16_lossy(&pbuf[..sz as usize]))
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_lowercase();
+            if !exe.is_empty() {
+                let list = &mut *(lparam as *mut Vec<(isize, String, String)>);
+                list.push((hwnd as isize, exe, title));
+            }
+        }
+        1
+    }
+
+    let mut out: Vec<(isize, String, String)> = Vec::new();
+    unsafe {
+        EnumWindows(Some(enum_proc), &mut out as *mut _ as LPARAM);
+    }
+    out
+}
+
+pub fn get_current_foreground_window_info() -> Option<(isize, String, String)> {
     unsafe {
         let fg = GetForegroundWindow();
         if fg.is_null() {
             return None;
         }
-        let mut pid = 0u32;
-        GetWindowThreadProcessId(fg, &mut pid);
-        if pid == 0 || pid == std::process::id() {
-            return None;
-        }
-        let mut tbuf = [0u16; 256];
-        let tlen = GetWindowTextW(fg, tbuf.as_mut_ptr(), tbuf.len() as i32);
+        let mut title_buf = [0u16; 256];
+        let tlen = GetWindowTextW(fg, title_buf.as_mut_ptr(), title_buf.len() as i32);
         let title = if tlen > 0 {
-            String::from_utf16_lossy(&tbuf[..tlen as usize])
+            String::from_utf16_lossy(&title_buf[..tlen as usize])
         } else {
             String::new()
         };
-        let proc_h = windows_sys::Win32::System::Threading::OpenProcess(
-            windows_sys::Win32::System::Threading::PROCESS_QUERY_LIMITED_INFORMATION,
-            0,
-            pid,
-        );
-        if proc_h.is_null() {
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(fg, &mut pid);
+        if pid == 0 {
+            return None;
+        }
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() || h == INVALID_HANDLE_VALUE {
             return None;
         }
         let mut pbuf = [0u16; 520];
         let mut sz = pbuf.len() as u32;
-        let ok = windows_sys::Win32::System::Threading::QueryFullProcessImageNameW(
-            proc_h,
-            0,
-            pbuf.as_mut_ptr(),
-            &mut sz,
-        );
-        windows_sys::Win32::Foundation::CloseHandle(proc_h);
+        let ok = QueryFullProcessImageNameW(h, 0, pbuf.as_mut_ptr(), &mut sz);
+        CloseHandle(h);
         if ok == 0 || sz == 0 {
             return None;
         }
-        let path_s = String::from_utf16_lossy(&pbuf[..sz as usize]);
-        let exe = std::path::Path::new(&path_s)
+        let exe = Path::new(&String::from_utf16_lossy(&pbuf[..sz as usize]))
             .file_name()
-            .and_then(|s| s.to_str())
+            .and_then(|n| n.to_str())
             .unwrap_or("")
             .to_lowercase();
         Some((fg as isize, exe, title))
     }
 }
 
-fn read_browser_address_bar(hwnd_raw: isize) -> Option<String> {
-    if hwnd_raw == 0 {
-        return None;
-    }
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        let res = (|| -> Option<String> {
-            let uia: IUIAutomation =
-                CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()?;
-            let root = uia
-                .ElementFromHandle(WIN_HWND(hwnd_raw as *mut core::ffi::c_void))
-                .ok()?;
-            let cond = uia
-                .CreatePropertyCondition(
+/// Persistent single-STA UIAutomation worker (COM + CUIAutomation initialized ONCE,
+/// inspects only lightweight Edit/TabItem controls so overhead stays < 50 ms & 0% idle CPU).
+fn spawn_persistent_sta_uia_worker(
+    cache: Arc<Mutex<HashMap<isize, (String, String, usize, Instant)>>>,
+) -> (mpsc::Sender<UiaProbeRequest>, mpsc::Receiver<UiaProbeResult>) {
+    let (tx, rx_req) = mpsc::channel::<UiaProbeRequest>();
+    let (tx_res, rx_res) = mpsc::channel::<UiaProbeResult>();
+
+    let _ = thread::Builder::new()
+        .name("friday-uia-sta".into())
+        .spawn(move || unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let uia: Option<IUIAutomation> =
+                CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok();
+
+            while let Ok(req) = rx_req.recv() {
+                let Some(ref auto) = uia else { continue; };
+                if req.hwnd_raw == 0 {
+                    continue;
+                }
+                let Ok(root) = auto.ElementFromHandle(WIN_HWND(req.hwnd_raw as *mut core::ffi::c_void)) else {
+                    continue;
+                };
+
+                let mut url_hint = String::new();
+                if let Ok(cond_edit) = auto.CreatePropertyCondition(
                     UIA_ControlTypePropertyId,
                     &windows::core::VARIANT::from(UIA_EditControlTypeId.0 as i32),
-                )
-                .ok()?;
-            let edits = root.FindAll(TreeScope_Descendants, &cond).ok()?;
-            let n = edits.Length().unwrap_or(0).min(12);
-            for i in 0..n {
-                if let Ok(el) = edits.GetElement(i) {
-                    if let Ok(pat) = el.GetCurrentPattern(UIA_ValuePatternId) {
-                        if let Ok(vp) = pat.cast::<IUIAutomationValuePattern>() {
-                            if let Ok(val) = vp.CurrentValue() {
-                                let s = val.to_string();
-                                if s.contains('.') || s.contains("://") || s.contains('/') {
-                                    return Some(s);
+                ) {
+                    if let Ok(edits) = root.FindAll(TreeScope_Descendants, &cond_edit) {
+                        let n = edits.Length().unwrap_or(0).min(8);
+                        for i in 0..n {
+                            if let Ok(el) = edits.GetElement(i) {
+                                if let Ok(pat) = el.GetCurrentPattern(UIA_ValuePatternId) {
+                                    if let Ok(vp) = pat.cast::<IUIAutomationValuePattern>() {
+                                        if let Ok(val) = vp.CurrentValue() {
+                                            let s = val.to_string();
+                                            if s.contains('.') || s.contains("://") || s.contains("udm=50") {
+                                                url_hint = s;
+                                                break;
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
                     }
                 }
-            }
-            None
-        })();
-        CoUninitialize();
-        res
-    }
-}
 
-/// Layer 1 + targeted OCR fallback inspection of external AI prompt input & recent visible text.
-fn read_external_ai_prompt_and_chat(hwnd_raw: isize) -> String {
-    if hwnd_raw == 0 {
-        return String::new();
-    }
-    let uia_res = unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        let text = (|| -> Option<String> {
-            let uia: IUIAutomation =
-                CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()?;
-            let root = uia
-                .ElementFromHandle(WIN_HWND(hwnd_raw as *mut core::ffi::c_void))
-                .ok()?;
-            let cond = uia.CreateTrueCondition().ok()?;
-            let arr = root.FindAll(TreeScope_Descendants, &cond).ok()?;
-            let len = arr.Length().unwrap_or(0).min(80);
-            let mut seen = HashSet::new();
-            let mut out = Vec::new();
-            for i in 0..len {
-                let Ok(el) = arr.GetElement(i) else { continue; };
-                if let Ok(pat) = el.GetCurrentPattern(UIA_ValuePatternId) {
-                    if let Ok(vp) = pat.cast::<IUIAutomationValuePattern>() {
-                        if let Ok(val) = vp.CurrentValue() {
-                            let s = val.to_string().trim().to_string();
-                            if s.len() >= 4 && !s.starts_with("http") && seen.insert(s.clone()) {
-                                out.push(s);
-                            }
-                        }
+                let mut tab_count = 2usize;
+                if let Ok(cond_tab) = auto.CreatePropertyCondition(
+                    UIA_ControlTypePropertyId,
+                    &windows::core::VARIANT::from(UIA_TabItemControlTypeId.0 as i32),
+                ) {
+                    if let Ok(tabs) = root.FindAll(TreeScope_Descendants, &cond_tab) {
+                        let c = tabs.Length().unwrap_or(2).max(1) as usize;
+                        tab_count = c;
                     }
                 }
-                if let Ok(pat) = el.GetCurrentPattern(UIA_TextPatternId) {
-                    if let Ok(tp) = pat.cast::<IUIAutomationTextPattern>() {
-                        if let Ok(doc) = tp.DocumentRange() {
-                            if let Ok(bstr) = doc.GetText(900) {
-                                let s = bstr.to_string().trim().to_string();
-                                if s.len() >= 6 && seen.insert(s.clone()) {
-                                    out.push(s);
+
+                let mut ai_sample = String::new();
+                if req.need_ai_sample {
+                    if let Ok(cond_edit) = auto.CreatePropertyCondition(
+                        UIA_ControlTypePropertyId,
+                        &windows::core::VARIANT::from(UIA_EditControlTypeId.0 as i32),
+                    ) {
+                        if let Ok(edits) = root.FindAll(TreeScope_Descendants, &cond_edit) {
+                            let n = edits.Length().unwrap_or(0).min(8);
+                            for i in 0..n {
+                                if let Ok(el) = edits.GetElement(i) {
+                                    if let Ok(pat) = el.GetCurrentPattern(UIA_TextPatternId) {
+                                        if let Ok(tp) = pat.cast::<IUIAutomationTextPattern>() {
+                                            if let Ok(doc) = tp.DocumentRange() {
+                                                if let Ok(bstr) = doc.GetText(400) {
+                                                    let t = bstr.to_string().trim().to_string();
+                                                    if t.len() >= 4 {
+                                                        ai_sample.push_str(&t);
+                                                        ai_sample.push(' ');
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
                     }
+                    if ai_sample.trim().is_empty() {
+                        if let Ok(rep) = vision_ocr::read_screen_multilayer(0, None, true) {
+                            ai_sample = rep.combined_text.chars().take(500).collect();
+                        }
+                    }
                 }
+
+                if let Ok(mut g) = cache.lock() {
+                    if g.len() >= 32 {
+                        g.clear();
+                    }
+                    g.insert(req.hwnd_raw, (req.title.clone(), url_hint.clone(), tab_count, Instant::now()));
+                }
+
+                let _ = tx_res.send(UiaProbeResult {
+                    hwnd_raw: req.hwnd_raw,
+                    exe: req.exe,
+                    title: req.title,
+                    url_hint,
+                    tab_count,
+                    ai_sample,
+                });
             }
-            (!out.is_empty()).then(|| out.join(" | "))
-        })();
-        CoUninitialize();
-        text
-    };
 
-    if let Some(txt) = uia_res {
-        if !txt.trim().is_empty() {
-            return txt;
-        }
-    }
+            drop(uia);
+            CoUninitialize();
+        });
 
-    // Targeted OCR fallback ONLY on the active foreground AI window if UIA exposed nothing
-    if let Ok(rep) = vision_ocr::read_screen_multilayer(0, None, true) {
-        return rep.combined_text.chars().take(600).collect();
-    }
-    String::new()
+    (tx, rx_res)
 }
 
 fn focus_window_raw(hwnd_raw: isize) -> bool {
@@ -1204,60 +1655,64 @@ fn focus_window_raw(hwnd_raw: isize) -> bool {
     }
 }
 
-fn send_ctrl_w_to_active_tab() {
+/// Closes a distracting tab safely: sends Ctrl+W only when multiple tabs exist;
+/// on single-tab windows navigates Back (Alt+Left) + minimizes instead of killing the browser.
+fn safe_close_or_deflect_browser_tab(hwnd_raw: isize, tab_count: usize) {
+    if tab_count <= 1 {
+        send_key_chord(VK_MENU, VK_LEFT);
+        unsafe {
+            ShowWindow(hwnd_raw as HWND, SW_MINIMIZE);
+        }
+    } else {
+        send_key_chord(VK_CONTROL, b'W' as u16);
+    }
+}
+
+fn send_key_chord(mod_vk: u16, key_vk: u16) {
     let inputs = [
         INPUT {
             r#type: INPUT_KEYBOARD,
             Anonymous: INPUT_0 {
-                ki: KEYBDINPUT {
-                    wVk: VK_CONTROL,
-                    wScan: 0,
-                    dwFlags: 0,
-                    time: 0,
-                    dwExtraInfo: 0,
-                },
+                ki: KEYBDINPUT { wVk: mod_vk, wScan: 0, dwFlags: 0, time: 0, dwExtraInfo: 0 },
             },
         },
         INPUT {
             r#type: INPUT_KEYBOARD,
             Anonymous: INPUT_0 {
-                ki: KEYBDINPUT {
-                    wVk: b'W' as u16,
-                    wScan: 0,
-                    dwFlags: 0,
-                    time: 0,
-                    dwExtraInfo: 0,
-                },
+                ki: KEYBDINPUT { wVk: key_vk, wScan: 0, dwFlags: 0, time: 0, dwExtraInfo: 0 },
             },
         },
         INPUT {
             r#type: INPUT_KEYBOARD,
             Anonymous: INPUT_0 {
-                ki: KEYBDINPUT {
-                    wVk: b'W' as u16,
-                    wScan: 0,
-                    dwFlags: KEYEVENTF_KEYUP,
-                    time: 0,
-                    dwExtraInfo: 0,
-                },
+                ki: KEYBDINPUT { wVk: key_vk, wScan: 0, dwFlags: KEYEVENTF_KEYUP, time: 0, dwExtraInfo: 0 },
             },
         },
         INPUT {
             r#type: INPUT_KEYBOARD,
             Anonymous: INPUT_0 {
-                ki: KEYBDINPUT {
-                    wVk: VK_CONTROL,
-                    wScan: 0,
-                    dwFlags: KEYEVENTF_KEYUP,
-                    time: 0,
-                    dwExtraInfo: 0,
-                },
+                ki: KEYBDINPUT { wVk: mod_vk, wScan: 0, dwFlags: KEYEVENTF_KEYUP, time: 0, dwExtraInfo: 0 },
             },
         },
     ];
     unsafe {
         SendInput(inputs.len() as u32, inputs.as_ptr(), std::mem::size_of::<INPUT>() as i32);
     }
+}
+
+fn generate_24char_challenge() -> String {
+    const ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+    let mut seed = Local::now().timestamp_nanos_opt().unwrap_or(987654321) as u64
+        ^ ((std::process::id() as u64) << 17);
+    let mut out = String::with_capacity(24);
+    for _ in 0..24 {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        let idx = (seed as usize) % ALPHABET.len();
+        out.push(ALPHABET[idx] as char);
+    }
+    out
 }
 
 fn quick_hash(s: &str) -> u64 {
@@ -1275,7 +1730,6 @@ mod tests {
 
     #[test]
     fn test_wrap_around_schedule_window() {
-        // Overnight custom schedule 8:00 AM (480) -> 6:00 AM (360)
         assert!(is_within_schedule(9 * 60, 8 * 60, 6 * 60));
         assert!(is_within_schedule(23 * 60, 8 * 60, 6 * 60));
         assert!(is_within_schedule(2 * 60, 8 * 60, 6 * 60));
@@ -1283,18 +1737,26 @@ mod tests {
     }
 
     #[test]
-    fn test_youtube_and_cross_app_ai_classifier() {
+    fn test_youtube_and_cross_app_ai_classifier_and_taskmgr() {
         assert_eq!(
-            classify_foreground("zen.exe", "Electrostatics One Shot Lecture - NEET 2026 - YouTube", "https://youtube.com/watch?v=abc", &[]),
+            classify_foreground("zen.exe", "Electrostatics One Shot Lecture - NEET 2026 - YouTube", "https://youtube.com/watch?v=abc", &[], &[]),
             ForegroundKind::LectureAnchor
         );
         assert!(matches!(
-            classify_foreground("zen.exe", "Top 10 Funny Gaming Memes #Shorts - YouTube", "https://youtube.com/shorts/xyz", &[]),
+            classify_foreground("zen.exe", "Top 10 Funny Gaming Memes #Shorts - YouTube", "https://youtube.com/shorts/xyz", &[], &[]),
             ForegroundKind::DistractionBrowser(_)
         ));
         assert!(matches!(
-            classify_foreground("chrome.exe", "Physics Wallah Batch", "https://www.pw.live/study", &[]),
+            classify_foreground("chrome.exe", "Physics Wallah Batch", "https://www.pw.live/study", &[], &[]),
             ForegroundKind::LectureAnchor
+        ));
+        assert!(matches!(
+            classify_foreground("chrome.exe", "eadxmz/F.R.I.D.A.Y - GitHub", "https://github.com/eadxmz", &[], &[]),
+            ForegroundKind::DistractionBrowser(_)
+        ));
+        assert!(matches!(
+            classify_foreground("taskmgr.exe", "Task Manager", "", &[], &[]),
+            ForegroundKind::TaskMonitor(_)
         ));
 
         assert_eq!(
@@ -1318,5 +1780,43 @@ mod tests {
             classify_study_relevance("Tell me a funny joke and write a story about valorant", &[]),
             RelevanceVerdict::OffTopic(_)
         ));
+    }
+
+    #[test]
+    fn test_multi_subject_context_escalation_and_emergency_override() {
+        let dir = std::env::temp_dir().join("friday_study_multi_test");
+        let _ = std::fs::create_dir_all(&dir);
+        let mem = MemoryStore::open(&dir.join("study.db")).unwrap();
+        let mut eng = StudyModeEngine::load_from_memory(&mem);
+        eng.active = true;
+
+        // Multi-subject transition Physics -> Biology
+        eng.update_lecture_context(100, "zen.exe", "Electrostatics Gauss Law Physics Wallah");
+        assert_eq!(eng.lecture.as_ref().unwrap().subject, SubjectKind::Physics);
+        eng.update_lecture_context(101, "zen.exe", "Krebs Cycle & Glycolysis NEET Biology YouTube");
+        assert_eq!(eng.lecture.as_ref().unwrap().subject, SubjectKind::Biology);
+
+        // Tier-3 escalation token allows Google AI Mode search without distraction penalty
+        eng.register_ai_escalation("derivation of nernst equation");
+        let esc: Vec<String> = eng.ai_escalation_tokens.iter().map(|(t, _)| t.clone()).collect();
+        assert_eq!(
+            classify_foreground("zen.exe", "derivation of nernst equation - Google Search", "https://www.google.com/search?udm=50&q=nernst", &[], &esc),
+            ForegroundKind::LectureAnchor
+        );
+
+        // 24-char emergency challenge + 45s cooloff enforcement
+        let (msg, _) = eng.begin_emergency_unlock();
+        assert!(msg.contains("24") || eng.pending_unlock.as_ref().unwrap().phrase.len() == 24);
+        let code = eng.pending_unlock.as_ref().unwrap().phrase.clone();
+        // Should fail immediately before 45s wait!
+        assert!(eng.complete_emergency_unlock(&code, &mem).is_err());
+        // Simulate 46s elapsed + wrong code fails
+        eng.pending_unlock.as_mut().unwrap().started_at = Instant::now() - Duration::from_secs(46);
+        assert!(eng.complete_emergency_unlock("WRONGCODE123456789012345", &mem).is_err());
+        // Correct code after 46s unlocks cleanly!
+        assert!(eng.complete_emergency_unlock(&code, &mem).is_ok());
+        assert!(!eng.active);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

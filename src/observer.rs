@@ -9,10 +9,12 @@ use windows_sys::Win32::UI::Accessibility::{
     SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId, PostMessageW,
+    GetAncestor, GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId, PostMessageW,
+    GA_ROOT,
 };
 
 const EVENT_SYSTEM_FOREGROUND: u32 = 0x0003;
+const EVENT_OBJECT_SELECTION: u32 = 0x8006;
 const EVENT_OBJECT_NAMECHANGE: u32 = 0x800C;
 const WINEVENT_OUTOFCONTEXT: u32 = 0x0000;
 const WINEVENT_SKIPOWNPROCESS: u32 = 0x0002;
@@ -33,6 +35,7 @@ static OBS_SENDER: Mutex<Option<(mpsc::Sender<ForegroundSwitchEvent>, isize, Str
 pub struct ForegroundObserver {
     fg_hook: HWINEVENTHOOK,
     title_hook: HWINEVENTHOOK,
+    sel_hook: HWINEVENTHOOK,
 }
 
 impl ForegroundObserver {
@@ -42,6 +45,7 @@ impl ForegroundObserver {
             *guard = Some((tx, notify_hwnd as isize, String::new()));
         }
 
+        let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
         let fg_hook = unsafe {
             SetWinEventHook(
                 EVENT_SYSTEM_FOREGROUND,
@@ -50,7 +54,7 @@ impl ForegroundObserver {
                 Some(win_event_proc),
                 0,
                 0,
-                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+                flags,
             )
         };
         let title_hook = unsafe {
@@ -61,10 +65,28 @@ impl ForegroundObserver {
                 Some(win_event_proc),
                 0,
                 0,
-                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+                flags,
             )
         };
-        (Self { fg_hook, title_hook }, rx)
+        let sel_hook = unsafe {
+            SetWinEventHook(
+                EVENT_OBJECT_SELECTION,
+                EVENT_OBJECT_SELECTION,
+                std::ptr::null_mut(),
+                Some(win_event_proc),
+                0,
+                0,
+                flags,
+            )
+        };
+        (
+            Self {
+                fg_hook,
+                title_hook,
+                sel_hook,
+            },
+            rx,
+        )
     }
 }
 
@@ -76,6 +98,9 @@ impl Drop for ForegroundObserver {
             }
             if !self.title_hook.is_null() {
                 UnhookWinEvent(self.title_hook);
+            }
+            if !self.sel_hook.is_null() {
+                UnhookWinEvent(self.sel_hook);
             }
         }
         if let Ok(mut guard) = OBS_SENDER.lock() {
@@ -93,27 +118,46 @@ unsafe extern "system" fn win_event_proc(
     _ideventthread: u32,
     _dwmseventtime: u32,
 ) {
-    if idobject != 0 || idchild != 0 || hwnd.is_null() {
-        return;
-    }
-    let is_title_change = event == EVENT_OBJECT_NAMECHANGE;
-    if is_title_change {
-        // Ignore background/unfocused window title noise (0% overhead on unfocused updates)
-        if hwnd != GetForegroundWindow() {
-            return;
-        }
-    } else if event != EVENT_SYSTEM_FOREGROUND {
+    if hwnd.is_null() {
         return;
     }
 
+    let is_title_change = event != EVENT_SYSTEM_FOREGROUND;
+    let target_hwnd = if event == EVENT_SYSTEM_FOREGROUND {
+        if idobject != 0 || idchild != 0 {
+            return;
+        }
+        hwnd
+    } else if event == EVENT_OBJECT_NAMECHANGE {
+        // Strictly ignore child/background object name noise; accept only foreground top-level window title
+        if idobject != 0 || idchild != 0 {
+            return;
+        }
+        let fg = GetForegroundWindow();
+        if hwnd != fg {
+            return;
+        }
+        fg
+    } else if event == EVENT_OBJECT_SELECTION {
+        // Catch instant browser tab-switch selection inside active foreground window
+        let root = GetAncestor(hwnd, GA_ROOT);
+        let fg = GetForegroundWindow();
+        if root.is_null() || root != fg {
+            return;
+        }
+        root
+    } else {
+        return;
+    };
+
     let mut pid: u32 = 0;
-    GetWindowThreadProcessId(hwnd, &mut pid);
+    GetWindowThreadProcessId(target_hwnd, &mut pid);
     if pid == 0 {
         return;
     }
 
     let mut title_buf = [0u16; 256];
-    let tlen = GetWindowTextW(hwnd, title_buf.as_mut_ptr(), title_buf.len() as i32);
+    let tlen = GetWindowTextW(target_hwnd, title_buf.as_mut_ptr(), title_buf.len() as i32);
     let title = if tlen > 0 {
         String::from_utf16_lossy(&title_buf[..tlen as usize])
     } else {
@@ -144,35 +188,30 @@ unsafe extern "system" fn win_event_proc(
         || matches!(
             exe.as_str(),
             "friday.exe"
+                | "friday-watchdog.exe"
                 | "searchhost.exe"
                 | "shellexperiencehost.exe"
                 | "startmenuexperiencehost.exe"
                 | "lockapp.exe"
-                | "taskhostw.exe"
         )
     {
         return;
     }
 
-    let sig = format!("{}:{}:{}", hwnd as isize, exe, title);
-    if let Ok(mut guard) = OBS_SENDER.try_lock() {
-        if let Some((ref tx, hwnd_raw, ref mut last_sig)) = *guard {
+    let sig = format!("{}|{}|{}", target_hwnd as isize, exe, title);
+    if let Ok(mut guard) = OBS_SENDER.lock() {
+        if let Some((ref tx, notify_raw, ref mut last_sig)) = *guard {
             if *last_sig == sig {
                 return;
             }
             *last_sig = sig;
-            if tx
-                .send(ForegroundSwitchEvent {
-                    hwnd_raw: hwnd as isize,
-                    app_name: exe,
-                    window_title: title,
-                    is_title_change,
-                })
-                .is_ok()
-                && hwnd_raw != 0
-            {
-                PostMessageW(hwnd_raw as HWND, WM_APP_FOREGROUND_SWITCH, 0, 0);
-            }
+            let _ = tx.send(ForegroundSwitchEvent {
+                hwnd_raw: target_hwnd as isize,
+                app_name: exe,
+                window_title: title,
+                is_title_change,
+            });
+            PostMessageW(notify_raw as HWND, WM_APP_FOREGROUND_SWITCH, 0, 0);
         }
     }
 }

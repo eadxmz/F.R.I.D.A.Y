@@ -74,21 +74,19 @@ use windows_sys::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, GetCursorPos,
-    GetForegroundWindow, GetSystemMetrics, GetWindowLongPtrW, GetWindowThreadProcessId,
-    KillTimer, LoadIconW, LoadImageW, PostMessageW, PostQuitMessage, RegisterClassExW,
-    SetForegroundWindow, SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos,
-    ShowWindow, ShowWindowAsync, TrackPopupMenu, CS_HREDRAW, CS_VREDRAW, GWL_EXSTYLE,
-    GWLP_USERDATA, HWND_TOPMOST,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetForegroundWindow,
+    GetSystemMetrics, GetWindowLongPtrW, GetWindowThreadProcessId, KillTimer, LoadIconW,
+    LoadImageW, PostMessageW, PostQuitMessage, RegisterClassExW, SetForegroundWindow,
+    SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    ShowWindowAsync, CS_HREDRAW, CS_VREDRAW, GWL_EXSTYLE, GWLP_USERDATA, HWND_TOPMOST,
     IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTCOLOR, LR_SHARED, LWA_COLORKEY, MA_ACTIVATE,
-    MA_NOACTIVATE, MF_SEPARATOR, MF_STRING,
-    SM_CXSCREEN, SM_CYSCREEN, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN,
-    TPM_LEFTALIGN, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CHAR, WM_COMMAND, WM_CREATE, WM_DESTROY,
-    WM_DPICHANGED, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
-    WS_POPUP,
+    MA_NOACTIVATE, SC_CLOSE, SM_CXSCREEN, SM_CYSCREEN, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, WA_INACTIVE,
+    WM_ACTIVATE, WM_APP, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_DESTROY, WM_DPICHANGED,
+    WM_ENDSESSION, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_PAINT, WM_QUERYENDSESSION, WM_RBUTTONUP,
+    WM_SYSCOMMAND, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 use crate::coach::WorkflowSuggestion;
@@ -123,6 +121,10 @@ pub const CMD_TRAY_DEV_MODE: usize = 1004;
 pub const CMD_TRAY_VOICE_TEST: usize = 1005;
 pub const CMD_TRAY_TRIM_RAM: usize = 1006;
 pub const CMD_TRAY_QUIT: usize = 1007;
+pub const CMD_TRAY_VOICE_MUTE: usize = 1008;
+pub const CMD_TRAY_REPAIR_VOICE: usize = 1009;
+pub const CMD_TRAY_STUDY_STATS: usize = 1010;
+pub const CMD_TRAY_OPEN_EXPORTS: usize = 1011;
 
 const TIMER_ANIM_ID: usize = 10;
 const TIMER_CARET_ID: usize = 11;
@@ -191,8 +193,12 @@ pub struct HudInner {
     pub status_text: String,
     pub timer_text: String,
     pub study_badge: Option<String>,
+    pub study_locked: bool,
     pub namaz_countdown: Option<String>,
     pub audio_muted: bool,
+    pub index_status: String,
+    pub piper_repair_msg: Option<String>,
+    pub clipboard_chip: Option<String>,
     pub input_text: String,
     pub caret_byte: usize,
     pub sel_anchor: Option<usize>,
@@ -243,8 +249,12 @@ impl Default for HudState {
                 status_text: "F.R.I.D.A.Y. // Ready".to_string(),
                 timer_text: String::new(),
                 study_badge: None,
+                study_locked: false,
                 namaz_countdown: None,
                 audio_muted: false,
+                index_status: "Index: warming...".to_string(),
+                piper_repair_msg: None,
+                clipboard_chip: None,
                 input_text: String::new(),
                 caret_byte: 0,
                 sel_anchor: None,
@@ -307,6 +317,28 @@ impl HudState {
             if let Some(m) = muted {
                 g.audio_muted = m;
             }
+        }
+    }
+
+    pub fn set_study_locked(&self, locked: bool) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.study_locked = locked;
+        }
+    }
+
+    pub fn is_study_locked(&self) -> bool {
+        self.inner.lock().map(|g| g.study_locked).unwrap_or(false)
+    }
+
+    pub fn set_index_status(&self, s: impl Into<String>) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.index_status = s.into();
+        }
+    }
+
+    pub fn set_piper_repair(&self, msg: Option<String>) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.piper_repair_msg = msg;
         }
     }
 
@@ -377,6 +409,11 @@ fn recompute_target_size(g: &mut HudInner) {
         HudMode::Palette => {
             // Fixed status/tooltip strip prevents window resize hover loops ("epilepsy")!
             let mut h = INPUT_BAR_H + CHIPS_ROW_H + TOOLTIP_LANE_H + 8.0;
+            if g.piper_repair_msg.is_some() {
+                h += 30.0;
+            } else if g.clipboard_chip.is_some() && g.input_text.is_empty() && g.drawer_title.is_none() {
+                h += 28.0;
+            }
             if g.workflow_suggestion.is_some() {
                 h += 32.0;
             }
@@ -1028,7 +1065,7 @@ impl HudRenderer {
                 rt,
                 &self.dwrite_factory,
                 &self.fmt_input,
-                "Type app, chat, math, screen OCR, ArtCraft, or study...",
+                "Ask F.R.I.D.A.Y., solve math, 'find inside ...', or type '?'...",
                 text_rect,
                 &muted_brush,
             );
@@ -1184,6 +1221,9 @@ impl HudRenderer {
             if let Some(ref nz) = g.namaz_countdown {
                 parts.push(nz.clone());
             }
+            if !g.index_status.is_empty() {
+                parts.push(g.index_status.clone());
+            }
             if g.audio_muted {
                 parts.push("MUTE".to_string());
             }
@@ -1205,6 +1245,63 @@ impl HudRenderer {
             if is_tip_active { &accent_brush } else { &muted_brush },
         );
         y_cursor += TOOLTIP_LANE_H;
+
+        // Visible Piper Irish Voice Repair Alert Banner
+        if g.piper_repair_msg.is_some() {
+            let err_r = D2D_RECT_F { left: 14.0, top: y_cursor, right: w - 14.0, bottom: y_cursor + 26.0 };
+            rt.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT { rect: err_r, radiusX: 7.0, radiusY: 7.0 },
+                &surface_brush,
+            );
+            draw_text_simple(
+                rt,
+                &self.dwrite_factory,
+                &self.fmt_sub,
+                "Irish neural TTS (Piper) needs repair — robotic fallback is disabled.",
+                D2D_RECT_F { left: 22.0, top: y_cursor, right: w - 166.0, bottom: y_cursor + 26.0 },
+                &crit_brush,
+            );
+            let rep_r = D2D_RECT_F { left: w - 158.0, top: y_cursor + 2.0, right: w - 20.0, bottom: y_cursor + 24.0 };
+            rt.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT { rect: rep_r, radiusX: 5.0, radiusY: 5.0 },
+                &warn_brush,
+            );
+            draw_text_simple(rt, &self.dwrite_factory, &self.fmt_badge, "Repair Irish Voice", rep_r, &bg_brush);
+            new_zones.push(HitZone {
+                rect: rep_r,
+                tooltip: "Install & verify en_GB-jenny_dioco-medium.onnx locally",
+                action: HitAction::RunCmd("__install_irish_voice".into()),
+            });
+            y_cursor += 30.0;
+        } else if let Some(ref clip_lbl) = g.clipboard_chip {
+            if g.input_text.is_empty() && g.drawer_title.is_none() {
+                let chip_r = D2D_RECT_F { left: 14.0, top: y_cursor, right: w - 14.0, bottom: y_cursor + 24.0 };
+                rt.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT { rect: chip_r, radiusX: 6.0, radiusY: 6.0 },
+                    &surface_brush,
+                );
+                draw_text_simple(
+                    rt,
+                    &self.dwrite_factory,
+                    &self.fmt_sub,
+                    clip_lbl,
+                    D2D_RECT_F { left: 22.0, top: y_cursor, right: w - 96.0, bottom: y_cursor + 24.0 },
+                    &accent_brush,
+                );
+                let act_r = D2D_RECT_F { left: w - 90.0, top: y_cursor + 2.0, right: w - 20.0, bottom: y_cursor + 22.0 };
+                rt.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT { rect: act_r, radiusX: 5.0, radiusY: 5.0 },
+                    &row_hover_brush,
+                );
+                draw_text_simple(rt, &self.dwrite_factory, &self.fmt_badge, "Inspect", act_r, &text_brush);
+                new_zones.push(HitZone {
+                    rect: act_r,
+                    tooltip: "Analyze, audit, or solve current clipboard content",
+                    action: HitAction::RunCmd("__inspect_clipboard".into()),
+                });
+                y_cursor += 28.0;
+            }
+        }
 
         // Passive Workflow Suggestion Banner
         if let Some(ref sug) = g.workflow_suggestion {
@@ -1575,6 +1672,7 @@ unsafe fn create_argb_dib(hdc: WIN_HDC, w: i32, h: i32) -> Result<HBITMAP> {
 struct WindowCtx {
     state: Arc<HudState>,
     renderer: Option<HudRenderer>,
+    tray_hwnd: Option<HWND>,
 }
 
 unsafe fn load_app_icon(hinstance: isize, small: bool) -> isize {
@@ -1637,6 +1735,7 @@ pub fn create_hud_window(state: Arc<HudState>, saved_orb_pos: Option<(i32, i32)>
         let ctx = Box::new(WindowCtx {
             state: state.clone(),
             renderer: None,
+            tray_hwnd: None,
         });
         let ctx_ptr = Box::into_raw(ctx) as *const c_void;
 
@@ -1666,6 +1765,7 @@ pub fn create_hud_window(state: Arc<HudState>, saved_orb_pos: Option<(i32, i32)>
 
         let ctx_ref = &mut *(GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut WindowCtx);
         ctx_ref.renderer = HudRenderer::create(hwnd, px_w, px_h, use_dcomp).ok();
+        ctx_ref.tray_hwnd = crate::tray_menu::create_tray_menu_window(hwnd).ok();
 
         let _ = AddClipboardFormatListener(hwnd);
         add_system_tray_icon(hwnd);
@@ -1829,6 +1929,15 @@ pub fn open_command_palette(hwnd: HWND, state: &HudState) {
     if let Ok(mut g) = state.inner.lock() {
         g.mode = HudMode::Palette;
         g.caret_visible = true;
+        g.clipboard_chip = crate::vision_ocr::read_clipboard_text().ok().and_then(|clip| {
+            let t = clip.trim();
+            if t.len() >= 3 && t.len() <= 1024 {
+                let single: String = t.replace(['\r', '\n'], " ").chars().take(48).collect();
+                Some(format!("Clipboard detected: \"{}\"", single))
+            } else {
+                None
+            }
+        });
         recompute_target_size(&mut g);
     }
     unsafe {
@@ -2355,10 +2464,17 @@ unsafe extern "system" fn hud_wnd_proc(
                                 let _ = crate::vision_ocr::write_clipboard_text(txt);
                                 ctx.state.set_status("Copied diff/snippet to clipboard");
                                 render_hwnd_now(hwnd);
+                            } else if let Some(cmd_direct) = spec.strip_prefix("__cmd:") {
+                                submit_command(hwnd, &ctx.state, cmd_direct.to_string());
                             } else if spec.starts_with("__") {
                                 submit_command(hwnd, &ctx.state, spec);
-                            } else {
+                            } else if spec.starts_with("http://")
+                                || spec.starts_with("https://")
+                                || (spec.len() >= 3 && spec.as_bytes()[1] == b':')
+                            {
                                 submit_command(hwnd, &ctx.state, format!("open {}", spec));
+                            } else {
+                                submit_command(hwnd, &ctx.state, spec);
                             }
                             focus_hud_window(hwnd, &ctx.state);
                         }
@@ -2613,48 +2729,92 @@ unsafe extern "system" fn hud_wnd_proc(
             0
         }
         WM_TRAY_ICON => {
-            if lparam as u32 == WM_RBUTTONUP {
+            if lparam as u32 == WM_LBUTTONUP {
                 let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut WindowCtx;
-                let locked = if !ptr.is_null() {
+                if !ptr.is_null() {
                     let ctx = &*ptr;
-                    ctx.state.game_lock.load(Ordering::Relaxed)
-                } else {
-                    false
-                };
-                let menu = CreatePopupMenu();
-                AppendMenuW(menu, MF_STRING, CMD_TRAY_PALETTE, widestring::u16cstr!("Open Command Bar (Alt+Space)").as_ptr());
-                AppendMenuW(menu, MF_STRING, CMD_TRAY_TOGGLE_HUD, widestring::u16cstr!("Show / Hide Orb").as_ptr());
-                AppendMenuW(
-                    menu,
-                    MF_STRING,
-                    CMD_TRAY_GAME_LOCK,
-                    if locked {
-                        widestring::u16cstr!("Unlock Orb (Alt+Shift+G)").as_ptr()
-                    } else {
-                        widestring::u16cstr!("Game / Focus Lock Orb (Alt+Shift+G)").as_ptr()
-                    },
-                );
-                AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
-                AppendMenuW(menu, MF_STRING, CMD_TRAY_STUDY_MODE, widestring::u16cstr!("Activate Study Mode").as_ptr());
-                AppendMenuW(menu, MF_STRING, CMD_TRAY_DEV_MODE, widestring::u16cstr!("Activate Dev Mode").as_ptr());
-                AppendMenuW(menu, MF_STRING, CMD_TRAY_VOICE_TEST, widestring::u16cstr!("Test Offline Irish Voice").as_ptr());
-                AppendMenuW(menu, MF_STRING, CMD_TRAY_TRIM_RAM, widestring::u16cstr!("Trim Working Set RAM").as_ptr());
-                AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
-                AppendMenuW(menu, MF_STRING, CMD_TRAY_QUIT, widestring::u16cstr!("Quit F.R.I.D.A.Y.").as_ptr());
+                    open_command_palette(hwnd, &ctx.state);
+                }
+            } else if lparam as u32 == WM_RBUTTONUP {
+                let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut WindowCtx;
+                if !ptr.is_null() {
+                    let ctx = &*ptr;
+                    let snap = {
+                        let g = ctx.state.inner.lock().ok();
+                        let game_lock = ctx.state.game_lock.load(Ordering::Relaxed);
+                        let study_locked = g.as_ref().map(|x| x.study_locked).unwrap_or(false);
+                        let badge = g.as_ref().and_then(|x| x.study_badge.clone());
+                        let namaz = g.as_ref().and_then(|x| x.namaz_countdown.clone());
+                        let idx_s = g.as_ref().map(|x| x.index_status.clone()).unwrap_or_default();
+                        let muted = g.as_ref().map(|x| x.audio_muted).unwrap_or(false);
+                        let repair = g.as_ref().map(|x| x.piper_repair_msg.is_some()).unwrap_or(false);
+                        let ws = crate::sys_gov::get_working_set_mb();
 
-                let mut pt = POINT { x: 0, y: 0 };
-                GetCursorPos(&mut pt);
-                SetForegroundWindow(hwnd);
-                TrackPopupMenu(menu, TPM_BOTTOMALIGN | TPM_LEFTALIGN, pt.x, pt.y, 0, hwnd, std::ptr::null());
-                DestroyMenu(menu);
+                        let (status_label, status_accent_kind) = if study_locked {
+                            if badge.as_deref().map(|b| b.contains("NAMAZ")).unwrap_or(false) {
+                                ("NAMAZ PAUSE".to_string(), 2)
+                            } else {
+                                ("STUDY LOCKED".to_string(), 1)
+                            }
+                        } else if game_lock {
+                            ("GAME LOCK".to_string(), 3)
+                        } else {
+                            ("READY".to_string(), 0)
+                        };
+
+                        let mut sub_parts = vec![format!("{:.1} MB", ws)];
+                        if let Some(n) = namaz {
+                            sub_parts.push(n);
+                        } else if !idx_s.is_empty() {
+                            sub_parts.push(idx_s);
+                        }
+                        crate::tray_menu::TrayMenuSnapshot {
+                            status_label,
+                            status_accent_kind,
+                            subtitle: sub_parts.join(" | "),
+                            study_locked,
+                            game_lock,
+                            tts_muted: muted,
+                            voice_repair_needed: repair,
+                        }
+                    };
+                    if let Some(th) = ctx.tray_hwnd {
+                        crate::tray_menu::show_tray_menu(th, hwnd, snap);
+                    }
+                }
             }
             0
         }
         WM_COMMAND => {
-            // Forward tray TrackPopupMenu WM_COMMAND straight to main message loop!
             PostMessageW(std::ptr::null_mut(), WM_APP_TRAY_CMD, wparam, lparam);
             0
         }
+        WM_SYSCOMMAND => {
+            if (wparam & 0xFFF0) == SC_CLOSE as usize {
+                let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut WindowCtx;
+                if !ptr.is_null() {
+                    let ctx = &*ptr;
+                    if ctx.state.is_study_locked() {
+                        submit_command(hwnd, &ctx.state, "emergency unlock".into());
+                        return 0;
+                    }
+                }
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_CLOSE => {
+            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut WindowCtx;
+            if !ptr.is_null() {
+                let ctx = &*ptr;
+                if ctx.state.is_study_locked() {
+                    submit_command(hwnd, &ctx.state, "emergency unlock".into());
+                    return 0;
+                }
+            }
+            PostMessageW(std::ptr::null_mut(), WM_APP_TRAY_CMD, CMD_TRAY_QUIT, 0);
+            0
+        }
+        WM_QUERYENDSESSION | WM_ENDSESSION => DefWindowProcW(hwnd, msg, wparam, lparam),
         WM_TIMER => {
             let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut WindowCtx;
             if !ptr.is_null() {
@@ -2754,7 +2914,11 @@ unsafe extern "system" fn hud_wnd_proc(
         WM_DESTROY => {
             let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut WindowCtx;
             if !ptr.is_null() {
-                drop(Box::from_raw(ptr));
+                let ctx = Box::from_raw(ptr);
+                if let Some(th) = ctx.tray_hwnd {
+                    DestroyWindow(th);
+                }
+                drop(ctx);
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             }
             remove_system_tray_icon(hwnd);

@@ -3,7 +3,7 @@ use rustfft::{num_complex::Complex, FftPlanner};
 use std::f32::consts::PI;
 use std::io::{Read, Write};
 use std::os::windows::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -297,15 +297,25 @@ fn word_to_small_number(w: &str) -> Option<i64> {
     })
 }
 
+fn replace_ascii_ci(s: &str, needle: &str, replacement: &str) -> String {
+    let sl = s.to_ascii_lowercase();
+    if let Some(idx) = sl.find(needle) {
+        format!("{}{}{}", &s[..idx], replacement, &s[idx + needle.len()..])
+    } else {
+        s.to_string()
+    }
+}
+
 pub fn normalize_spoken_command(raw: &str, known_terms: &[String]) -> String {
     let mut s = raw
         .trim()
-        .trim_end_matches(&['.', '!', '?', ','][..])
+        .trim_matches(&['.', '!', '?', ',', ';', ':'][..])
         .to_string();
 
     // Strip repeated wake words and spoken conversational filler prefixes & suffixes
+    // while leaving standalone bare slang ("yo", "bro", "bruh") intact for ChatEngine.
     loop {
-        let lower = s.to_lowercase();
+        let lower = s.to_ascii_lowercase();
         let mut stripped = false;
         for pat in [
             "hey friday",
@@ -314,6 +324,7 @@ pub fn normalize_spoken_command(raw: &str, known_terms: &[String]) -> String {
             "hi friday",
             "yo friday",
             "friday",
+            "hey bro",
             "please",
             "can you",
             "could you",
@@ -324,26 +335,51 @@ pub fn normalize_spoken_command(raw: &str, known_terms: &[String]) -> String {
             "um",
             "like",
             "kindly",
+            "yo",
+            "bro",
+            "bruh",
+            "dude",
+            "fam",
+            "deadass",
+            "no cap",
+            "lowkey",
+            "highkey",
+            "ngl",
+            "tbh",
+            "finna",
+            "tryna",
+            "lemme",
+            "gimme",
         ] {
             if let Some(after) = lower.strip_prefix(pat) {
                 if after.starts_with(|c: char| c.is_whitespace() || matches!(c, ',' | ':' | ';' | '.')) {
-                    s = s[pat.len()..]
+                    let rest = s[pat.len()..]
                         .trim_start_matches(|c: char| {
                             c.is_whitespace() || matches!(c, ',' | ':' | ';' | '.')
                         })
+                        .trim()
                         .to_string();
-                    stripped = true;
-                    break;
+                    if !rest.is_empty() {
+                        s = rest;
+                        stripped = true;
+                        break;
+                    }
                 }
             }
         }
         if !stripped {
-            for suffix in [" please", " thanks", " thank you", " friday"] {
+            for suffix in [" please", " thanks", " thank you", " friday", " bro", " bruh", " no cap", " fr"] {
                 if lower.ends_with(suffix) && s.len() > suffix.len() {
                     let cut = s.len() - suffix.len();
-                    s = s[..cut].trim_end_matches(&['.', '!', '?', ','][..]).trim().to_string();
-                    stripped = true;
-                    break;
+                    let rest = s[..cut]
+                        .trim_end_matches(&['.', '!', '?', ',', ';', ':'][..])
+                        .trim()
+                        .to_string();
+                    if !rest.is_empty() {
+                        s = rest;
+                        stripped = true;
+                        break;
+                    }
                 }
             }
         }
@@ -352,7 +388,8 @@ pub fn normalize_spoken_command(raw: &str, known_terms: &[String]) -> String {
         }
     }
 
-    let mut work = s.replace("art craft", "artcraft")
+    let mut work = s
+        .replace("art craft", "artcraft")
         .replace("Art Craft", "ArtCraft")
         .replace("word craft", "wordcraft")
         .replace("deck craft", "deckcraft")
@@ -361,7 +398,20 @@ pub fn normalize_spoken_command(raw: &str, known_terms: &[String]) -> String {
         .replace("pdf craft", "pdfcraft")
         .replace("photo craft", "photocraft");
 
-    let wl = work.to_lowercase();
+    // Strip punctuation glued to tokens (e.g. "Open Zen." -> "Open Zen", while keeping 14:25 or C:\path).
+    let clean_tokens: Vec<String> = work
+        .split_whitespace()
+        .map(|tok| {
+            tok.trim_start_matches(&['"', '\'', '(', '['][..])
+                .trim_end_matches(&['.', ',', '!', '?', ';', ':', '"', '\'', ')', ']'][..])
+                .to_string()
+        })
+        .filter(|t| !t.is_empty())
+        .collect();
+    if !clean_tokens.is_empty() {
+        work = clean_tokens.join(" ");
+    }
+
     for (from, to) in [
         ("multiplied by", "*"),
         ("divided by", "/"),
@@ -376,28 +426,42 @@ pub fn normalize_spoken_command(raw: &str, known_terms: &[String]) -> String {
         ("skip intro please", "skip intro"),
         ("skip o p", "skip op"),
         ("skip opening theme", "skip op"),
+        ("lock in mode", "enable study mode"),
+        ("time to lock in", "enable study mode"),
+        ("lock in study mode", "enable study mode"),
+        ("eye am back", "i am back"),
+        ("open then", "open zen"),
+        ("open send", "open zen"),
+        ("open sun", "open zen"),
+        ("open sin", "open zen"),
+        ("open when", "open zen"),
+        ("study statistics", "study stats"),
     ] {
-        if wl.contains(from) {
-            let idx = work.to_lowercase().find(from).unwrap_or(0);
-            work = format!("{}{}{}", &work[..idx], to, &work[idx + from.len()..]);
-        }
+        work = replace_ascii_ci(&work, from, to);
+    }
+    if work.eq_ignore_ascii_case("lock in") {
+        work = "enable study mode".to_string();
+    }
+    if work.to_ascii_lowercase().starts_with("a joke") {
+        work = "tell me a joke".to_string();
     }
 
     // Convert number words & math operator words token by token
     let tokens: Vec<&str> = work.split_whitespace().collect();
     let is_media_seek = {
-        let low = work.to_lowercase();
+        let low = work.to_ascii_lowercase();
         low.starts_with("go to ") || low.starts_with("jump to ") || low.starts_with("seek to ")
     };
 
     let mut out_tokens: Vec<String> = Vec::new();
     let mut i = 0usize;
     while i < tokens.len() {
-        let tl = tokens[i].trim_matches(&[',', '.'][..]).to_lowercase();
+        let clean_tok = tokens[i].trim_matches(&[',', '.', '!', '?', ';'][..]);
+        let tl = clean_tok.to_ascii_lowercase();
         if let Some(n1) = word_to_small_number(&tl) {
             let mut val = n1;
             if i + 1 < tokens.len() {
-                let t2 = tokens[i + 1].trim_matches(&[',', '.'][..]).to_lowercase();
+                let t2 = tokens[i + 1].trim_matches(&[',', '.', '!', '?'][..]).to_ascii_lowercase();
                 if n1 >= 20 && n1 < 100 && (1..=9).contains(&word_to_small_number(&t2).unwrap_or(0)) {
                     val += word_to_small_number(&t2).unwrap();
                     i += 1;
@@ -405,7 +469,7 @@ pub fn normalize_spoken_command(raw: &str, known_terms: &[String]) -> String {
                     val *= 100;
                     i += 1;
                     if i + 1 < tokens.len() {
-                        let t3 = tokens[i + 1].trim_matches(&[',', '.'][..]).to_lowercase();
+                        let t3 = tokens[i + 1].trim_matches(&[',', '.', '!', '?'][..]).to_ascii_lowercase();
                         if let Some(n3) = word_to_small_number(&t3) {
                             val += n3;
                             i += 1;
@@ -422,9 +486,11 @@ pub fn normalize_spoken_command(raw: &str, known_terms: &[String]) -> String {
                 "over" if out_tokens.last().map(|p| p.chars().all(|c| c.is_ascii_digit())).unwrap_or(false) => "/",
                 "squared" => "^2",
                 "cubed" => "^3",
-                _ => tokens[i],
+                _ => clean_tok,
             };
-            out_tokens.push(mapped.to_string());
+            if !mapped.is_empty() {
+                out_tokens.push(mapped.to_string());
+            }
         }
         i += 1;
     }
@@ -439,21 +505,45 @@ pub fn normalize_spoken_command(raw: &str, known_terms: &[String]) -> String {
     }
 
     let joined = out_tokens.join(" ");
-    let joined_low = joined.to_lowercase();
+    let joined_low = joined.to_ascii_lowercase();
+
+    // Snap misspelled app targets after "open " / "launch " / "start " against known_terms
+    if !known_terms.is_empty() {
+        for verb in ["open ", "launch ", "start "] {
+            if let Some(arg) = joined_low.strip_prefix(verb) {
+                let arg_trim = arg.trim();
+                if !arg_trim.is_empty()
+                    && !arg_trim.contains(' ')
+                    && !known_terms.iter().any(|t| t.eq_ignore_ascii_case(arg_trim))
+                {
+                    let max_d = if arg_trim.len() <= 4 { 1 } else { 2 };
+                    let mut best: Option<(usize, &String)> = None;
+                    for term in known_terms {
+                        let tl = term.to_ascii_lowercase();
+                        let d = crate::nlu::damerau_levenshtein(arg_trim, &tl);
+                        if d <= max_d && best.map(|(bd, _)| d < bd).unwrap_or(true) {
+                            best = Some((d, term));
+                        }
+                    }
+                    if let Some((_, best_term)) = best {
+                        return format!("{}{}", verb, best_term.to_ascii_lowercase());
+                    }
+                }
+            }
+        }
+    }
 
     // Phonetic / fuzzy snap for short misheard voice commands against grammar terms
     if !known_terms.is_empty() && joined.split_whitespace().count() <= 3 {
         let mut best: Option<(f64, &String)> = None;
         for term in known_terms {
             let s = crate::nlu::fuzzy_match_score(&joined_low, term);
-            if s >= 72.0 {
-                if best.map(|(bs, _)| s > bs).unwrap_or(true) {
-                    best = Some((s, term));
-                }
+            if s >= 72.0 && best.map(|(bs, _)| s > bs).unwrap_or(true) {
+                best = Some((s, term));
             }
         }
         if let Some((score, best_term)) = best {
-            if score < 99.0 && crate::nlu::damerau_levenshtein(&joined_low, &best_term.to_lowercase()) <= 2 {
+            if score < 99.0 && crate::nlu::damerau_levenshtein(&joined_low, &best_term.to_ascii_lowercase()) <= 2 {
                 return best_term.clone();
             }
         }
@@ -825,6 +915,8 @@ pub struct LocalTtsEngine {
     active_seq: Arc<AtomicU64>,
     pub is_speaking: Arc<AtomicBool>,
     pub paused: Arc<AtomicBool>,
+    pub muted: Arc<AtomicBool>,
+    pub piper_healthy: Arc<AtomicBool>,
     skip_requested: Arc<AtomicBool>,
     pub last_error: Arc<Mutex<Option<String>>>,
     actor_done: Arc<AtomicBool>,
@@ -832,18 +924,66 @@ pub struct LocalTtsEngine {
 }
 
 impl LocalTtsEngine {
+    /// Verifies at startup that Piper (`en_GB-jenny_dioco-medium.onnx`) is present AND synthesizes valid PCM.
+    /// Never silently degrades to Microsoft David / SAPI.
+    pub fn startup_piper_self_test(paths: &AppPaths) -> Result<(PathBuf, u32)> {
+        let pp = paths.resolve_piper().context(
+            "PIPER_REPAIR_NEEDED: Piper neural TTS (piper.exe + en_GB-jenny_dioco-medium.onnx) is missing.",
+        )?;
+        let sr = pp
+            .config
+            .as_ref()
+            .and_then(|c| read_piper_sample_rate(c))
+            .unwrap_or(22_050);
+        let pcm = synthesize_piper_raw_pcm(&pp, "Ready.")
+            .map_err(|e| anyhow::anyhow!("PIPER_REPAIR_NEEDED: {}", e))?;
+        if pcm.len() < 1000 {
+            anyhow::bail!(
+                "PIPER_REPAIR_NEEDED: Piper returned invalid short PCM buffer ({} bytes).",
+                pcm.len()
+            );
+        }
+        Ok((pp.model, sr))
+    }
+
     pub fn new(paths: &AppPaths, is_speaking: Arc<AtomicBool>) -> Result<Self> {
         let active_seq = Arc::new(AtomicU64::new(0));
         let paused = Arc::new(AtomicBool::new(false));
+        let muted = Arc::new(AtomicBool::new(false));
+        let piper_healthy = Arc::new(AtomicBool::new(paths.resolve_piper().is_some()));
         let skip_requested = Arc::new(AtomicBool::new(false));
         let last_error = Arc::new(Mutex::new(None));
         let actor_done = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::channel::<TtsMsg>();
 
+        // Run asynchronous non-blocking startup Piper neural self-test
+        {
+            let test_paths = paths.clone();
+            let test_healthy = piper_healthy.clone();
+            let test_err = last_error.clone();
+            let _ = thread::Builder::new()
+                .name("friday-piper-selftest".into())
+                .spawn(move || match Self::startup_piper_self_test(&test_paths) {
+                    Ok(_) => {
+                        test_healthy.store(true, Ordering::Release);
+                    }
+                    Err(e) => {
+                        test_healthy.store(false, Ordering::Release);
+                        if let Ok(mut g) = test_err.lock() {
+                            if g.is_none() {
+                                *g = Some(e.to_string());
+                            }
+                        }
+                    }
+                });
+        }
+
         let worker_paths = paths.clone();
         let worker_seq = active_seq.clone();
         let worker_speaking = is_speaking.clone();
         let worker_paused = paused.clone();
+        let worker_muted = muted.clone();
+        let worker_healthy = piper_healthy.clone();
         let worker_skip = skip_requested.clone();
         let worker_err = last_error.clone();
         let worker_done = actor_done.clone();
@@ -854,12 +994,15 @@ impl LocalTtsEngine {
                 unsafe {
                     let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
                 }
-                let player = MediaPlayer::new().ok();
 
                 while let Ok(msg) = rx.recv() {
                     match msg {
                         TtsMsg::Shutdown => break,
                         TtsMsg::Speak { text, seq } => {
+                            if worker_muted.load(Ordering::Relaxed) {
+                                worker_speaking.store(false, Ordering::SeqCst);
+                                continue;
+                            }
                             let chunks = split_speech_chunks(&text);
                             if worker_seq.load(Ordering::SeqCst) != seq || chunks.is_empty() {
                                 continue;
@@ -878,16 +1021,22 @@ impl LocalTtsEngine {
                                 // Pipeline pre-synthesis of chunk N+1 while playing chunk N!
                                 let mut next_prefetched: Option<thread::JoinHandle<Result<Vec<u8>>>> = None;
                                 for idx in 0..chunks.len() {
-                                    if worker_seq.load(Ordering::SeqCst) != seq {
+                                    if worker_seq.load(Ordering::SeqCst) != seq
+                                        || worker_muted.load(Ordering::Relaxed)
+                                    {
                                         break;
                                     }
                                     while worker_paused.load(Ordering::SeqCst) {
-                                        if worker_seq.load(Ordering::SeqCst) != seq {
+                                        if worker_seq.load(Ordering::SeqCst) != seq
+                                            || worker_muted.load(Ordering::Relaxed)
+                                        {
                                             break;
                                         }
                                         thread::sleep(Duration::from_millis(30));
                                     }
-                                    if worker_seq.load(Ordering::SeqCst) != seq {
+                                    if worker_seq.load(Ordering::SeqCst) != seq
+                                        || worker_muted.load(Ordering::Relaxed)
+                                    {
                                         break;
                                     }
                                     worker_skip.store(false, Ordering::SeqCst);
@@ -927,46 +1076,28 @@ impl LocalTtsEngine {
                                     };
                                     match play_res {
                                         Ok(()) => {
+                                            worker_healthy.store(true, Ordering::Release);
                                             if let Ok(mut e) = worker_err.lock() {
                                                 *e = None;
                                             }
                                         }
                                         Err(err) => {
+                                            // Refuse silent fallback to robotic Windows David / SAPI!
+                                            worker_healthy.store(false, Ordering::Release);
                                             if let Ok(mut e) = worker_err.lock() {
-                                                *e = Some(format!("Piper error: {}", err));
+                                                *e = Some(format!("PIPER_REPAIR_NEEDED: {}", err));
                                             }
-                                            if let Some(ref mp) = player {
-                                                let _ = speak_winrt_female_only(
-                                                    mp,
-                                                    &chunks[idx],
-                                                    &worker_seq,
-                                                    seq,
-                                                    &worker_paused,
-                                                    &worker_skip,
-                                                );
-                                            }
+                                            break;
                                         }
                                     }
                                 }
-                            } else if let Some(ref mp) = player {
-                                for chunk in &chunks {
-                                    if worker_seq.load(Ordering::SeqCst) != seq {
-                                        break;
-                                    }
-                                    worker_skip.store(false, Ordering::SeqCst);
-                                    if let Err(err) = speak_winrt_female_only(
-                                        mp,
-                                        chunk,
-                                        &worker_seq,
-                                        seq,
-                                        &worker_paused,
-                                        &worker_skip,
-                                    ) {
-                                        if let Ok(mut e) = worker_err.lock() {
-                                            *e = Some(format!("TTS fallback: {}", err));
-                                        }
-                                        break;
-                                    }
+                            } else {
+                                worker_healthy.store(false, Ordering::Release);
+                                if let Ok(mut e) = worker_err.lock() {
+                                    *e = Some(
+                                        "PIPER_REPAIR_NEEDED: Piper neural TTS (en_GB-jenny_dioco-medium.onnx) missing or broken. Click Repair Irish Voice."
+                                            .into(),
+                                    );
                                 }
                             }
 
@@ -978,7 +1109,6 @@ impl LocalTtsEngine {
                     }
                 }
 
-                drop(player);
                 unsafe {
                     CoUninitialize();
                 }
@@ -991,6 +1121,8 @@ impl LocalTtsEngine {
             active_seq,
             is_speaking,
             paused,
+            muted,
+            piper_healthy,
             skip_requested,
             last_error,
             actor_done,
@@ -999,6 +1131,9 @@ impl LocalTtsEngine {
     }
 
     pub fn speak(&self, text: &str) -> Result<()> {
+        if self.muted.load(Ordering::Relaxed) {
+            return Ok(());
+        }
         let trimmed = text.trim();
         if trimmed.is_empty() {
             return Ok(());
@@ -1013,6 +1148,32 @@ impl LocalTtsEngine {
             })
             .context("TTS actor channel closed")?;
         Ok(())
+    }
+
+    pub fn set_muted(&self, mute: bool) {
+        self.muted.store(mute, Ordering::SeqCst);
+        if mute {
+            self.stop();
+        }
+    }
+
+    pub fn is_muted(&self) -> bool {
+        self.muted.load(Ordering::Relaxed)
+    }
+
+    pub fn is_piper_healthy(&self) -> bool {
+        self.piper_healthy.load(Ordering::Acquire)
+    }
+
+    pub fn needs_piper_repair(&self) -> Option<String> {
+        if self.piper_healthy.load(Ordering::Acquire) {
+            return None;
+        }
+        self.last_error
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .or_else(|| Some("PIPER_REPAIR_NEEDED: Irish voice model check pending or failed.".into()))
     }
 
     pub fn pause(&self) {
@@ -1068,13 +1229,20 @@ impl LocalTtsEngine {
                     .as_ref()
                     .and_then(|c| read_piper_sample_rate(c))
                     .unwrap_or(22_050);
+                let health = if self.is_piper_healthy() {
+                    "HEALTHY"
+                } else {
+                    "REPAIR NEEDED"
+                };
                 format!(
-                    "Piper Irish Female READY ({}, {} Hz WASAPI stream)",
+                    "Piper Irish Female {} ({}, {} Hz WASAPI stream, muted={})",
+                    health,
                     p.model.display(),
-                    sr
+                    sr,
+                    self.is_muted()
                 )
             }
-            None => "Piper Irish model not installed yet (run 'setup voice' or scripts/download_irish_voice.ps1)".into(),
+            None => "PIPER_REPAIR_NEEDED: Piper Irish model not installed yet (click Repair Irish Voice or run 'setup voice')".into(),
         };
 
         let female_voices = list_female_winrt_voices();
@@ -1091,10 +1259,10 @@ impl LocalTtsEngine {
             .unwrap_or_else(|| "None".into());
 
         format!(
-            "TTS: {}\nFemale OneCore voices: {}\nMic: {}\nLast TTS note: {}",
+            "TTS: {}\nFemale OneCore voices (reference only): {}\nMic: {}\nLast TTS note: {}",
             piper_str,
             if female_voices.is_empty() {
-                "None (Piper required for female Irish voice)".into()
+                "None (Piper Irish neural voice active)".into()
             } else {
                 female_voices.join(", ")
             },
@@ -1405,6 +1573,7 @@ pub(crate) fn is_rejected_male_voice(name: &str) -> bool {
         || l.contains("sean")
 }
 
+#[allow(dead_code)]
 fn speak_winrt_female_only(
     player: &MediaPlayer,
     text: &str,
@@ -2006,6 +2175,23 @@ mod tests {
             normalize_spoken_command("Friday, open art craft status", &terms),
             "open artcraft status"
         );
+        assert_eq!(
+            normalize_spoken_command("Open Zen.", &terms),
+            "Open Zen"
+        );
+        assert_eq!(
+            normalize_spoken_command("Hey Friday, open then please!", &terms),
+            "open zen"
+        );
+        assert_eq!(
+            normalize_spoken_command("yo friday bro lock in please", &terms),
+            "enable study mode"
+        );
+        assert_eq!(
+            normalize_spoken_command("eye am back", &terms),
+            "i am back"
+        );
+        assert_eq!(normalize_spoken_command("yo", &terms), "yo");
 
         let long_txt = "Rust ensures memory safety via ownership rules and borrowing. Each value in Rust has a single owner at any point in time. Data races are prevented at compile time through Send and Sync traits! Would you like more examples?";
         let chunks = split_speech_chunks(long_txt);
@@ -2062,5 +2248,25 @@ mod tests {
                 assert!(!msg.trim().is_empty());
             }
         }
+    }
+
+    #[test]
+    fn test_piper_startup_self_test_and_mute_control() {
+        let paths = AppPaths::resolve();
+        let res = LocalTtsEngine::startup_piper_self_test(&paths);
+        if paths.resolve_piper().is_some() {
+            assert!(res.is_ok(), "Piper self-test should pass when Piper is installed: {:?}", res);
+        } else {
+            assert!(res.is_err());
+        }
+        let speaking = Arc::new(AtomicBool::new(false));
+        let engine = LocalTtsEngine::new(&paths, speaking).unwrap();
+        assert!(!engine.is_muted());
+        engine.set_muted(true);
+        assert!(engine.is_muted());
+        engine.speak("This should not speak while muted").unwrap();
+        engine.set_muted(false);
+        assert!(!engine.is_muted());
+        engine.shutdown();
     }
 }

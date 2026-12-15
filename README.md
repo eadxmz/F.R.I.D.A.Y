@@ -6,36 +6,40 @@ Ultra-lightweight (**< 25 MB idle RAM**, **0.0% idle CPU**, **< 250 MB typical t
 
 ## Architecture Highlights
 
-1. **Direct2D + DirectWrite + DirectComposition 3-State Collapsible Orb HUD (`src/hud.rs`)**
+1. **Direct2D + DirectWrite + DirectComposition 3-State Orb HUD & Custom Tray Menu (`src/hud.rs`, `src/tray_menu.rs`)**
    - **Custom Icon & Crisp `Cascadia Code` Typography (`assets/friday.ico`, `build.rs`):** Embedded multi-resolution app icon across taskbar, system tray, and window frame; Per-Monitor DPI v2 scaling with DirectComposition and automatic WARP / `UpdateLayeredWindow` fallback for low-spec GPUs.
-   - **Flicker-Free 3-State Lifecycle (0% Idle CPU):**
+   - **Custom Direct2D Themed System Tray Menu (`src/tray_menu.rs`):** Replaces stock Win32 menus with a frameless rounded Direct2D layered popup positioned via `Shell_NotifyIconGetRect` (clamped cleanly inside the monitor work area), 100 ms ease-out fade-in, live status pills, mute/lock/study toggles, and a greyed-out **locked `Quit F.R.I.D.A.Y.` row** while Study Mode is active.
+   - **Flicker-Free 3-State Lifecycle & QoL (`0%` Idle CPU):**
      - **State 1 — Collapsed Round Orb:** Sleek 42x42 px draggable orb (coordinates persisted in SQLite).
-     - **State 2 — Hover Pill:** 140 ms expand / 420 ms pointer-leave hysteresis prevents hover boundary flickering; tooltips render in a reserved lower status strip without shifting window geometry or overlapping input.
-     - **State 3 — Command Palette & Scrollable Result Drawer:** Pressing `Alt + Space` or clicking focuses cleanly (clearing `WS_EX_NOACTIVATE`), clips input text before `Lock`, renders single-line `DWRITE_WORD_WRAPPING_NO_WRAP` category pills, displays live Study/Namaz badges, and includes Drawer **`Speak` / `Stop`**, **`Copy`**, and **`Clear`** buttons.
+     - **State 2 — Hover Pill:** 140 ms expand / 420 ms pointer-leave hysteresis eliminates hover boundary flickering; tooltips render in a reserved lower status strip showing live file-index status, Study/Namaz countdown, and `MUTE` badge.
+     - **State 3 — Command Palette & Scrollable Drawer:** `Alt + Space` focuses cleanly, inspects clipboard context on open, displays `Repair Irish Voice` alert banners if Piper fails self-test, supports interactive **`?` / `help` cheat-sheet**, and renders live progress bars plus **`Speak` / `Stop`**, **`Copy`**, and **`Clear`** controls.
    - **Game / Focus Lock (`Alt + Shift + G`):** Locks F.R.I.D.A.Y. into a ~30% opacity click-through ghost orb (`WS_EX_TRANSPARENT` + `HTTRANSPARENT`).
-2. **Offline Irish Female Voice, Spoken Normalizer & WASAPI Capture (`src/voice.rs`)**
-   - **Streaming Irish Female TTS:** Streams raw PCM (`--output-raw`) from **Piper (`en_GB-jenny_dioco-medium.onnx`)** directly to **WASAPI** using pipelined sentence-chunked synthesis (`N+1` while playing `N`, zero hard truncation), plus `stop talking`, `pause talking`, `resume talking`, and `next sentence` controls. Strict female-only OneCore fallback (never male voices).
-   - **Spoken Command Normalizer & Clean Speech:** Strips wake words/punctuation/fillers (`"Hey Friday, please solve six plus seven?"` -> `"solve 6 + 7"`, `"fourteen twenty five"` -> `"14:25"`), dynamically snaps grammar terms, and sanitizes paths/symbols (`"ArtCraft apps"`).
-   - **WASAPI 16 kHz Capture + Mic Privacy Guard:** Checks Windows ConsentStore (`HKCU`/`HKLM`); if denied, displays a one-click **`Enable Microphone`** button (`ms-settings:privacy-microphone`) + **`Retry Mic`**.
+2. **Offline Irish Female Voice, Spoken/Slang Normalizer & WASAPI Capture (`src/voice.rs`)**
+   - **Verified Piper Neural TTS (`en_GB-jenny_dioco-medium.onnx`):** Performs a non-blocking startup Piper self-test (`Ready.`) and refuses silent fallback into robotic Microsoft SAPI/David voices (surfacing a one-click **`Repair Irish Voice`** banner if missing or broken). Streams raw PCM (`--output-raw`) to **WASAPI** via pipelined sentence-chunked synthesis (`stop talking`, `pause talking`, `resume talking`, `next sentence`, tray Mute toggle).
+   - **Spoken & Slang Command Normalizer:** Strips wake words, trailing punctuation (`"Open Zen."` -> `"Open Zen"`), and conversational/casual fillers (`"yo friday bro lock in please"` -> `"enable study mode"`), snaps phonetic/Damerau-Levenshtein typos (`"open then"` -> `"open zen"`), and sanitizes paths/symbols for natural speech.
+   - **WASAPI 16 kHz Capture + Mic Privacy Guard:** Checks Windows ConsentStore (`HKCU`/`HKLM`); if denied, displays **`Enable Microphone`** (`ms-settings:privacy-microphone`) + **`Retry Mic`**.
 3. **Multi-Layer Screen Reader & Capture Exclusion (`src/vision_ocr.rs`)**
    - Excludes F.R.I.D.A.Y. HUD windows from screen capture (`WDA_EXCLUDEFROMCAPTURE` + temporary HUD hide during captures) so OCR never reads F.R.I.D.A.Y. itself.
-   - Combines **Layer 1 UIAutomation** (`TextPattern`/`ValuePattern`/`Name`), **Layer 2 DXGI + Preprocessing** (auto dark-mode inversion, contrast stretch, 2x bilinear upscale + offline `Windows.Media.Ocr`), and **Layer 3 Math Layout Reconstruction** (superscripts like `c^2` and subscripts).
-4. **Supercharged `solve` Engine — Basic to NEET/JEE & On-Screen Solving (`src/solver.rs`, `src/coach.rs`)**
-   - Strips leading command verbs (`solve 6+7` -> `13`, algebra, systems, calculus, units, matrices) and supports **`solve screen`** for on-screen MCQs and numericals (with automatic Private Research fallback for conceptual edge cases).
-   - Built-in NEET/JEE formulas & calculators for Physics (kinematics, Bohr, lens/mirror, Coulomb, Carnot, Ohm's law, radioactive half-life) and Chemistry (matrix equation balancer, stoichiometry, Nernst, Faraday `96500 C/mol`, Henderson-Hasselbalch buffers, pH/pOH) + Zstd/BM25/FTS5 NCERT Chemistry & Biology vault.
+   - Combines **Layer 1 UIAutomation** (`TextPattern`/`ValuePattern`/`Name`), **Layer 2 DXGI + Preprocessing** (auto dark-mode inversion, contrast stretch, 2x bilinear upscale + offline `Windows.Media.Ocr`), and **Layer 3 Math Layout Reconstruction**.
+4. **Tiered `solve` Engine + Tier-3 Google AI Mode Escalation (`src/solver.rs`, `src/router.rs`, `src/coach.rs`)**
+   - **Tier 1 (< 5 ms Local):** Strips command verbs (`solve 6+7` -> `13`), handles algebra, systems, calculus, units, matrices, NEET/JEE Physics & Chemistry equations, `solve screen` MCQ/numerical parsing, and FTS5/BM25 NCERT vault cards.
+   - **Tier 2 (< 1.5 s RAM Private Research):** Searches ephemeral WinHTTP providers and extracts Readability/TextRank answers in memory.
+   - **Tier 3 (Google AI Mode `udm=50` Escalation):** Triggered automatically when Tier 1 & Tier 2 cannot solve a complex problem or manually via `ask ai mode <q>` / `<q> --ai`; registers query tokens with `study_guard` so Study Mode stays happy and offers a one-click **`Read Answer to Drawer`** capture.
 5. **Conversational Engine, Upgraded Private Search & Image Intel (`src/chat.rs`, `src/private_search.rs`, `src/image_intel.rs`)**
-   - **Conversational Engine (`src/chat.rs`):** Witty, stateful greetings, check-ins, jokes, follow-ups, and study-aware banter.
-   - **Ephemeral Private Search (`src/private_search.rs`):** Normalizes casual/elongated queries (`"nahhhhh"` -> `"nah"`), searches zero-history WinHTTP endpoints (DuckDuckGo HTML/Instant JSON, Wikipedia, Wiktionary, StackExchange, MDN, docs.rs, Brave HTML, or custom SearXNG), and summarizes top pages in RAM via Readability + TF-IDF TextRank.
-   - **Image Intel (`src/image_intel.rs`):** WIC & clipboard DIB analysis (palette quantization, `dHash`, luma, sharpness, EXIF hints, WinRT OCR) + clean visual/web reverse-lookup links.
-6. **Millisecond Local OS Search & Verified ArtCraft CLI Orchestration (`src/fast_search.rs`, `src/artcraft.rs`)**
-   - **`FastFileIndex`:** Memory-compact interned path arena across fixed drives and user libraries with live kernel `ReadDirectoryChangesW` updates (`find *.mp4 in Videos`, `find report in D:`).
-   - **ArtCraft Suite:** Interactive capability templates plus verified CLI execution for **`wordcraft-cli.exe`** (`create a formatted word doc about ...` -> `convert`), **`deckcraft-cli.exe`** (`make a presentation on ...` -> `run --cmd-file`), **`filmcraft-cli.exe`** (`import <file> into filmcraft` -> `--save-as import`), **`gridcraft-cli.exe`**, **`photocraft-cli.exe`**, and **`pdfcraft-cli.exe`**.
-7. **Autonomous NEET Study Mode & Shia Ithna Ashari (Jafari) Namaz Auto-Pause (`src/study_guard.rs`, `src/namaz.rs`)**
-   - **Event-Driven Guardian (`0%` polling CPU):** Hooks `EVENT_SYSTEM_FOREGROUND` + `EVENT_OBJECT_NAMECHANGE` + browser UIA address/title inspection; anchors onto PW (`pw.live`) / study YouTube lectures, auto-closes/minimizes distractions (`Ctrl+W` + lecture focus), and allows Google Search (5m grace) and External AI tools (`Google AI Mode`, `Gemini`, `ChatGPT`, `Antigravity`, `Claude`, `Perplexity`, `Copilot`) ONLY for study/equation queries—issuing Strike 1 warning and Strike 2 auto-close on off-topic chats.
-   - **Jafari Namaz Integration:** Offline solar ephemeris (Fajr 16°, Maghrib 4°, Isha 14°, Sunset-to-Fajr Midnight) with 5-minute pre-Azan alerts, automatic Study Mode pause (`>= 45m` afternoon Dhuhr lunch window), hydration/focus reminders, wrap-around daily schedules (`8am to 6am`), and **`"I am back"`** instant resume.
-8. **Universal Media Controls, Code Auditing & DSP Video Editing (`src/media_ctrl.rs`, `src/code_assist.rs`, `src/video_editor.rs`)**
+   - **Conversational Engine (`src/chat.rs`):** Witty, stateful greetings, casual Gen Z/Alpha banter (`yo`, `bet`, `no cap`, `fr`, `vibe check`, `am i cooked`), check-ins, jokes, follow-ups, and study-aware nudges.
+   - **Ephemeral Private Search (`src/private_search.rs`):** Normalizes slang/elongations (`"nahhhhh"` -> `"nah"`), queries zero-history WinHTTP endpoints (DuckDuckGo HTML/Instant JSON, Wikipedia full sections API, Wiktionary, StackExchange, MDN, docs.rs, Brave HTML, custom SearXNG), and summarizes top pages in RAM.
+   - **Image Intel (`src/image_intel.rs`, `src/media_fetch.rs`):** Local WIC/clipboard analysis (`dHash`, palette, luma, EXIF, OCR) plus RAM-only Wikimedia Commons / Openverse raster image fetching (`> 500px`, magic-byte validated) and pure-Rust quantitative chart PNG plotting (`y = log10(x)`, `ln(x)`).
+6. **Research-Backed OOXML Docs, Context Formatting & Millisecond Content Search (`src/doc_gen.rs`, `src/ooxml_zip.rs`, `src/fast_search.rs`, `src/artcraft.rs`)**
+   - **Content-First 4-Stage Docs/Decks/Sheets (`src/doc_gen.rs`):** Computes local math/STEM tables (e.g. exact log tables + chart), fetches structured Wikipedia/web sections + Wikimedia visuals in RAM, rejects boilerplate via strict anti-filler guards, writes valid Deflate-compressed `.docx` / `.pptx` / formula-backed `.xlsx` (real Excel `=LOG10`/`=LN`/`=LOG`/`=SUM` formulas, frozen panes, AutoFilter) / `.pdf` (via `wordcraft-cli convert`) under `%USERPROFILE%\Documents\FRIDAY_Exports\`, and shows **`Open File`** + **`Open Folder`** drawer buttons.
+   - **Context-Aware Blueprints:** Automatically applies distinct Academic (`Times New Roman`, `#0F2942`), Formal/Business (`Calibri`, `#0B3954`), or Informal (`Segoe UI`, vibrant palette) styles across Word and 16:9 PowerPoint slides.
+   - **`FastFileIndex` (`src/fast_search.rs`):** Live indexing progress status in HUD footer, extension filters (`find word`, `find excel`, `find pdf`), and pure-Rust **inside-document content search (`find inside <keyword>` / `search docs for <keyword>`)** across `.docx`/`.xlsx`/`.pptx`/`.pdf` (including `FlateDecode` PDF streams via `flate2`) backed by SQLite FTS5 `doc_content_fts`.
+7. **Tamper-Proof Autonomous NEET Study Mode, Companion Watchdog & Jafari Namaz (`src/study_guard.rs`, `src/watchdog.rs`, `src/bin/friday_watchdog.rs`, `src/namaz.rs`)**
+   - **Instant Lecture Anchoring & Guard:** Snapshots all open windows via `EnumWindows` on activation (< 50 ms) to lock onto the best active Physics/Chemistry/Biology lecture (`ActiveLectureContext`), uses a persistent single-STA COM UIA worker + `EVENT_SYSTEM_FOREGROUND` / `EVENT_OBJECT_SELECTION`, avoids accidentally closing a single-tab browser (`Alt+Left` when `tab_count <= 1`), guards Task Manager and Cross-App AI chats, and logs subject analytics (`study stats`).
+   - **Multi-Layer Tamper-Proof Lock:** Hardens process termination DACL (`SetSecurityInfo`), blocks casual tray Quit / `WM_CLOSE` / `Alt+F4` (always preserving `WM_QUERYENDSESSION`/`WM_ENDSESSION` OS shutdowns), spawns **`friday-watchdog.exe`** (~0.3 MB RAM, 0% idle CPU, respawning `< 200 ms` with `--restore-study` on abnormal termination), and requires a 24-character verification challenge + 45-second mandatory cool-off (`emergency unlock`) to bypass early.
+   - **Jafari Namaz Integration:** Offline solar ephemeris (Fajr 16°, Maghrib 4°, Isha 14°, Sunset-to-Fajr Midnight) with 5-minute pre-Azan alerts, automatic Study Mode pause (`>= 45m` afternoon Dhuhr lunch break), hydration reminders (`set water interval`), and **`"I am back"`** resume.
+8. **Universal Media Controls, Code Auditing, Crash Telemetry & DSP Video Editing (`src/media_ctrl.rs`, `src/code_assist.rs`, `src/video_editor.rs`)**
    - SMTC + Core Audio volume/seek + anime `skip intro` / `skip op` / `next episode` via UIA + OCR click locator.
-   - Tree-sitter AST flaw detector (Rust, Python, C/C++, JS/TS) + local linter integration; `rustfft` beat onset + hysteresis silence removal -> FFmpeg `filter_complex` pipeline.
+   - Tree-sitter AST flaw detector + linter orchestration; `rustfft` beat onset + hysteresis silence removal -> FFmpeg; persistent panic hook writing `%LOCALAPPDATA%\FRIDAY\crash.log`.
 
 ---
 
@@ -45,7 +49,7 @@ Ultra-lightweight (**< 25 MB idle RAM**, **0.0% idle CPU**, **< 250 MB typical t
 # 1. Run unit & integration tests
 cargo test
 
-# 2. Build size-optimized standalone binary
+# 2. Build size-optimized standalone binaries (friday.exe + friday-watchdog.exe)
 cargo build --release
 
 # 3. Download offline Piper Irish female voice (~84 MB)
@@ -70,8 +74,8 @@ powershell -ExecutionPolicy Bypass -File .\scripts\download_ffmpeg.ps1
 * **`Alt + Shift + N`**: Toggle numbered UIAutomation click overlay (`click <N>`).
 
 ### Example Prompts
-* **NEET Study Mode & Namaz:** `enable study mode`, `study status`, `set study schedule 8am to 6am`, `set location lucknow`, `namaz times`, `allow topic organic`, `I am back`, `disable study mode`
-* **Conversational & STEM (`solve`):** `hey friday`, `solve 6+7`, `solve screen`, `solve x^2 - 5x + 6 = 0`, `kinematics u=0 a=5 t=4`, `bohr Z=1 n=2`, `faraday I=2 A t=965 s eq=31.75`, `ph 0.01 M HCl`, `limit (x^2 - 4)/(x - 2) as x->2`
-* **ArtCraft & Fast OS Search:** `artcraft`, `create a formatted word doc about human physiology`, `make a presentation on ray optics`, `import lecture.mp4 from Videos into filmcraft`, `find *.mp4 in Videos`, `find notes on machine`
+* **NEET Study Mode & Namaz:** `enable study mode`, `lock in`, `study stats`, `this is my lecture`, `set study schedule 8am to 6am`, `set water interval 45`, `set default browser zen`, `set location lucknow`, `namaz times`, `I am back`, `emergency unlock`
+* **Conversational & STEM (`solve` + AI Mode):** `yo`, `vibe check`, `solve 6+7`, `solve screen`, `ask ai mode derive lenz law`, `<question> --ai`, `solve x^2 - 5x + 6 = 0`, `kinematics u=0 a=5 t=4`, `bohr Z=1 n=2`, `faraday I=2 A t=965 s eq=31.75`, `ph 0.01 M HCl`
+* **ArtCraft & Fast OS Search:** `create a formatted word doc about the values of log`, `make a presentation on ray optics`, `create a spreadsheet on values of log`, `create a pdf about thermodynamics`, `find word notes`, `find inside photosynthesis`, `import lecture.mp4 into filmcraft`
 * **Private Search & Image Intel:** `search rust memory safety`, `private search thermodynamics second law`, `analyze clipboard image`, `reverse search screen`
-* **Media, Voice & System:** `skip intro`, `go to 14:25`, `pause talking`, `resume talking`, `next sentence`, `stop talking`, `voice test`, `game mode`, `health`, `trim ram`, `quit`
+* **Media, Voice & System:** `?`, `skip intro`, `go to 14:25`, `pause talking`, `resume talking`, `next sentence`, `stop talking`, `voice status`, `voice test`, `game mode`, `health`, `trim ram`, `quit`

@@ -4,6 +4,8 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use crate::coach::ZstdKnowledgeVault;
+use crate::doc_gen::{self, DocFormat};
 use crate::fast_search::FastFileIndex;
 use crate::launcher::LaunchEntry;
 use crate::paths::AppPaths;
@@ -191,11 +193,12 @@ impl ArtCraftSuite {
         } else {
             format!("Ready suites ({}): {}", installed.len(), installed.join(", "))
         });
-        lines.push("Try: create a formatted word doc about human heart and cardiac cycle".into());
-        lines.push("Try: make a presentation on electrochemistry and nernst equation".into());
+        lines.push("Try: create a formatted word doc about the values of log".into());
+        lines.push("Try: make a presentation on electrochemistry --academic".into());
+        lines.push("Try: create a spreadsheet on values of log".into());
+        lines.push("Try: create a proposal about solar microgrids --formal".into());
         lines.push("Try: import clip.mp4 from Videos into filmcraft".into());
         lines.push("Try: open notes.pdf in pdfcraft  |  open budget.xlsx in gridcraft".into());
-        lines.push("Try: pdfcraft info notes.pdf  |  wordcraft convert in.md out.docx".into());
         lines
     }
 
@@ -266,89 +269,56 @@ impl ArtCraftSuite {
         Ok(if stdout.is_empty() { stderr } else { stdout })
     }
 
-    /// Creates a cleanly structured HTML source -> converts to `.docx` via `wordcraft-cli convert`
-    /// -> opens the formatted `.docx` in WordCraft.
-    pub fn create_formatted_word_doc(
+    /// Creates a real researched/computed, image-embedded, context-formatted OOXML document,
+    /// slide deck, spreadsheet, or PDF in `Documents\FRIDAY_Exports\` and opens it in ArtCraft.
+    pub fn create_formatted_artifact(
         &self,
         topic: &str,
+        fmt: DocFormat,
+        vault: Option<&ZstdKnowledgeVault>,
         paths: &AppPaths,
+        enable_web: bool,
         open_gui: bool,
-    ) -> Result<(PathBuf, String)> {
-        let clean_topic = topic.trim();
-        let slug = sanitize_filename(clean_topic);
-        let out_dir = paths.notes_dir.join("artcraft_docs");
-        std::fs::create_dir_all(&out_dir)?;
-        let html_path = out_dir.join(format!("{}.html", slug));
-        let docx_path = out_dir.join(format!("{}.docx", slug));
+        on_progress: &(dyn Fn(f32, String) + Send + Sync),
+    ) -> Result<(PathBuf, String, Vec<String>)> {
+        let brief = doc_gen::build_research_brief(topic, vault, enable_web, true, on_progress)?;
+        let word_cli = self
+            .apps
+            .get(&CraftKind::WordCraft)
+            .and_then(|a| a.cli_exe.as_deref());
+        let out_path = doc_gen::save_generated_artifact(&brief, fmt, paths, word_cli)?;
+        let out_str = out_path.to_string_lossy().into_owned();
 
-        let html = build_structured_word_html(clean_topic);
-        std::fs::write(&html_path, html)?;
-
-        let out_str = docx_path.to_string_lossy().into_owned();
-        let in_str = html_path.to_string_lossy().into_owned();
-        let cli_msg = self.run_cli(CraftKind::WordCraft, &["convert", &in_str, &out_str])?;
-        let _ = std::fs::remove_file(&html_path);
-
+        let (app_alias, fmt_label) = match fmt {
+            DocFormat::Docx => ("wordcraft", "WordCraft DOCX"),
+            DocFormat::Pptx => ("deckcraft", "DeckCraft PPTX"),
+            DocFormat::Xlsx => ("gridcraft", "GridCraft XLSX"),
+            DocFormat::Pdf => ("pdfcraft", "PdfCraft PDF"),
+        };
         if open_gui {
-            let _ = self.open_file_in_app(Some("wordcraft"), Some(&out_str));
+            let _ = self.open_file_in_app(Some(app_alias), Some(&out_str));
         }
 
+        on_progress(1.0, format!("{} ready!", fmt_label));
+        let fname = out_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("output");
         let summary = format!(
-            "Created formatted WordCraft document '{}' ({})",
-            docx_path.file_name().unwrap_or_default().to_string_lossy(),
-            if cli_msg.is_empty() { "DOCX ready" } else { &cli_msg }
+            "Created {} '{}' ({} formatting, {} images, {} tables)",
+            fmt_label,
+            fname,
+            brief.context.label(),
+            brief.images.len(),
+            brief.tables.len()
         );
-        Ok((docx_path, summary))
-    }
-
-    /// Builds a structured multi-slide outline -> runs `deckcraft-cli run --cmd-file ... --save out.deckcraft`
-    /// -> opens the deck in DeckCraft.
-    pub fn create_deckcraft_presentation(
-        &self,
-        topic: &str,
-        paths: &AppPaths,
-        open_gui: bool,
-    ) -> Result<(PathBuf, String)> {
-        let clean_topic = topic.trim();
-        let slug = sanitize_filename(clean_topic);
-        let out_dir = paths.notes_dir.join("artcraft_decks");
-        std::fs::create_dir_all(&out_dir)?;
-        let cmd_path = out_dir.join(format!("{}_cmds.txt", slug));
-        let deck_path = out_dir.join(format!("{}.deckcraft", slug));
-
-        let outline_md = build_structured_deck_outline(clean_topic);
-        let outline_json = serde_json::json!({
-            "text": outline_md,
-            "markdown": true,
-        });
-        let props_json = serde_json::json!({
-            "title": clean_topic,
-            "author": "F.R.I.D.A.Y. Local Algorithmic Engine",
-            "comments": "Structured study & briefing deck generated offline via DeckCraft CLI"
-        });
-        let cmd_script = format!(
-            "file.properties={}\nslide.fromOutline={}\n",
-            props_json, outline_json
-        );
-        std::fs::write(&cmd_path, cmd_script)?;
-
-        let cmd_str = cmd_path.to_string_lossy().into_owned();
-        let deck_str = deck_path.to_string_lossy().into_owned();
-        let _ = self.run_cli(
-            CraftKind::DeckCraft,
-            &["run", "--cmd-file", &cmd_str, "--save", &deck_str],
-        )?;
-        let _ = std::fs::remove_file(&cmd_path);
-
-        if open_gui {
-            let _ = self.open_file_in_app(Some("deckcraft"), Some(&deck_str));
-        }
-
-        let summary = format!(
-            "Created DeckCraft presentation '{}' with 5 structured slides.",
-            deck_path.file_name().unwrap_or_default().to_string_lossy()
-        );
-        Ok((deck_path, summary))
+        let details = vec![
+            summary.clone(),
+            format!("Context: {}  |  Title: {}", brief.context.label(), brief.title),
+            format!("Path: {}", out_path.display()),
+            format!("Sections: {}", brief.sections.iter().map(|s| s.heading.as_str()).collect::<Vec<_>>().join(" | ")),
+        ];
+        Ok((out_path, summary, details))
     }
 
     /// Uses fast_search to locate media anywhere on disk, creates/imports a FilmCraft project
@@ -395,39 +365,54 @@ impl ArtCraftSuite {
         &self,
         raw_cmd: &str,
         fast_idx: &FastFileIndex,
+        vault: Option<&ZstdKnowledgeVault>,
         paths: &AppPaths,
-    ) -> Result<(String, Vec<String>)> {
+        on_progress: &(dyn Fn(f32, String) + Send + Sync),
+    ) -> Result<(String, Vec<String>, Option<PathBuf>)> {
         let trimmed = raw_cmd.trim();
         let lower = trimmed.to_lowercase();
 
-        // 1. WordCraft structured formatted document creation
+        // 1. WordCraft researched + context-formatted DOCX creation
         if let Some(topic) = extract_creation_topic(
             &lower,
             trimmed,
             &[
                 "create a formatted word doc about ",
+                "create a formatted word doc on ",
                 "create formatted word doc about ",
                 "create a word doc about ",
+                "create a word doc on ",
+                "create a word doc for ",
                 "create word doc about ",
                 "create a word document on ",
                 "create a word document about ",
+                "create a word document for ",
                 "write a formatted doc about ",
+                "write a doc about ",
+                "create a doc about ",
+                "create a doc on ",
                 "create document about ",
+                "create an essay on ",
+                "write an assignment on ",
+                "create a report on ",
+                "create a proposal for ",
+                "create a proposal about ",
                 "wordcraft create ",
             ],
         ) {
-            let (docx, msg) = self.create_formatted_word_doc(topic, paths, true)?;
-            return Ok((
-                msg.clone(),
-                vec![
-                    msg,
-                    format!("Path: {}", docx.display()),
-                    "Formatting: Title banner, H1/H2 sections, key-concepts table, structured bullets.".into(),
-                ],
-            ));
+            let (path, msg, lines) = self.create_formatted_artifact(
+                topic,
+                DocFormat::Docx,
+                vault,
+                paths,
+                true,
+                true,
+                on_progress,
+            )?;
+            return Ok((msg, lines, Some(path)));
         }
 
-        // 2. DeckCraft multi-slide presentation creation
+        // 2. DeckCraft multi-slide researched PPTX creation
         if let Some(topic) = extract_creation_topic(
             &lower,
             trimmed,
@@ -438,19 +423,73 @@ impl ArtCraftSuite {
                 "create a presentation about ",
                 "create presentation on ",
                 "make slides on ",
+                "create slides on ",
                 "create slides about ",
                 "deckcraft create ",
             ],
         ) {
-            let (deck, msg) = self.create_deckcraft_presentation(topic, paths, true)?;
-            return Ok((
-                msg.clone(),
-                vec![
-                    msg,
-                    format!("Path: {}", deck.display()),
-                    "Slides: Title, Agenda, Core Principles, Formulas/Comparisons, Takeaways.".into(),
-                ],
-            ));
+            let (path, msg, lines) = self.create_formatted_artifact(
+                topic,
+                DocFormat::Pptx,
+                vault,
+                paths,
+                true,
+                true,
+                on_progress,
+            )?;
+            return Ok((msg, lines, Some(path)));
+        }
+
+        // 2b. GridCraft formula-backed XLSX creation
+        if let Some(topic) = extract_creation_topic(
+            &lower,
+            trimmed,
+            &[
+                "create a spreadsheet on ",
+                "create a spreadsheet about ",
+                "create a spreadsheet for ",
+                "make a spreadsheet on ",
+                "make an excel sheet on ",
+                "create an excel sheet on ",
+                "create an excel file about ",
+                "create excel sheet about ",
+                "gridcraft create ",
+            ],
+        ) {
+            let (path, msg, lines) = self.create_formatted_artifact(
+                topic,
+                DocFormat::Xlsx,
+                vault,
+                paths,
+                true,
+                true,
+                on_progress,
+            )?;
+            return Ok((msg, lines, Some(path)));
+        }
+
+        // 2c. PdfCraft PDF creation via styled DOCX -> wordcraft-cli convert
+        if let Some(topic) = extract_creation_topic(
+            &lower,
+            trimmed,
+            &[
+                "create a pdf about ",
+                "create a pdf on ",
+                "make a pdf on ",
+                "make a pdf about ",
+                "pdfcraft create ",
+            ],
+        ) {
+            let (path, msg, lines) = self.create_formatted_artifact(
+                topic,
+                DocFormat::Pdf,
+                vault,
+                paths,
+                true,
+                true,
+                on_progress,
+            )?;
+            return Ok((msg, lines, Some(path)));
         }
 
         // 3. FilmCraft fast import: "import <filename> from <folder/drive> into filmcraft"
@@ -463,7 +502,7 @@ impl ArtCraftSuite {
                 .to_string();
             let orig_q = extract_preserving_case_middle(trimmed, &query);
             let (proj, msg) = self.import_into_filmcraft(&orig_q, fast_idx, paths, true)?;
-            return Ok((msg.clone(), vec![msg, format!("Project: {}", proj.display())]));
+            return Ok((msg.clone(), vec![msg, format!("Project: {}", proj.display())], Some(proj)));
         }
 
         // 4. Open / import file into any Craft app with millisecond OS fallback: "open notes.pdf in pdfcraft"
@@ -473,14 +512,14 @@ impl ArtCraftSuite {
                 let orig_left = &trimmed[..left.len()];
                 if lower.starts_with("create ") || lower.starts_with("new ") {
                     let msg = self.open_file_in_app(Some(app_name), None)?;
-                    return Ok((msg.clone(), vec![msg]));
+                    return Ok((msg.clone(), vec![msg], None));
                 }
                 let file_tok = extract_file_token(orig_left).unwrap_or_else(|| orig_left.trim().to_string());
                 let resolved = resolve_or_find_file(&file_tok, fast_idx)
                     .map(|p| p.to_string_lossy().into_owned())
                     .unwrap_or(file_tok);
                 let msg = self.open_file_in_app(Some(app_name), Some(&resolved))?;
-                return Ok((msg.clone(), vec![msg, format!("Opened: {}", resolved)]));
+                return Ok((msg.clone(), vec![msg, format!("Opened: {}", resolved)], Some(PathBuf::from(resolved))));
             }
         }
 
@@ -489,12 +528,12 @@ impl ArtCraftSuite {
         if parts.len() >= 2 {
             if let Some(kind) = CraftKind::from_alias(parts[0]) {
                 let sub = parts[1].to_lowercase();
-                if matches!(sub.as_str(), "info" | "text" | "probe" | "validate" | "audit" | "inspect" | "eval") {
+                if matches!(sub.as_str(), "info" | "text" | "probe" | "validate" | "audit" | "inspect" | "eval" | "check") {
                     let rest_args: Vec<&str> = parts[1..].iter().map(|s| s.trim_matches('"')).collect();
                     let output = self.run_cli(kind, &rest_args)?;
                     let lines: Vec<String> = output.lines().take(24).map(String::from).collect();
                     let summary = format!("{} {} complete.", kind.display_name(), sub);
-                    return Ok((summary, lines));
+                    return Ok((summary, lines, None));
                 }
                 if sub == "convert" && parts.len() >= 4 {
                     let rest_args: Vec<&str> = parts[1..].iter().map(|s| s.trim_matches('"')).collect();
@@ -505,7 +544,7 @@ impl ArtCraftSuite {
                     } else {
                         output.lines().take(12).map(String::from).collect()
                     };
-                    return Ok((summary, lines));
+                    return Ok((summary, lines, None));
                 }
             }
         }
@@ -521,6 +560,7 @@ impl ArtCraftSuite {
             return Ok((
                 format!("Discovered {} ArtCraft suite apps and templates ready.", count),
                 lines,
+                None,
             ));
         }
 
@@ -595,86 +635,6 @@ fn sanitize_filename(topic: &str) -> String {
     if trimmed.is_empty() { "untitled".into() } else { trimmed }
 }
 
-fn escape_html(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-}
-
-fn build_structured_word_html(topic: &str) -> String {
-    let t = escape_html(topic);
-    format!(
-        r#"<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="utf-8" />
-<title>{t}</title>
-<style>
-  body {{ font-family: "Calibri", "Segoe UI", sans-serif; color: #1E293B; line-height: 1.55; margin: 36px; }}
-  h1 {{ color: #0F4C81; border-bottom: 2px solid #38BDF8; padding-bottom: 8px; font-size: 24pt; }}
-  h2 {{ color: #1E3A8A; margin-top: 22px; font-size: 15pt; }}
-  .summary {{ background: #F0F9FF; border-left: 4px solid #0284C7; padding: 12px 16px; margin: 14px 0; }}
-  table {{ width: 100%; border-collapse: collapse; margin: 16px 0; }}
-  th {{ background: #0F4C81; color: #FFFFFF; text-align: left; padding: 8px 10px; }}
-  td {{ border: 1px solid #CBD5E1; padding: 8px 10px; }}
-  ul {{ margin-left: 20px; }}
-</style>
-</head>
-<body>
-  <h1>{t}</h1>
-  <div class="summary"><strong>Executive Summary:</strong> Structured offline study and reference brief on <em>{t}</em> prepared by F.R.I.D.A.Y. &amp; WordCraft.</div>
-  <h2>1. Core Principles &amp; Scope</h2>
-  <ul>
-    <li><strong>Definition &amp; Fundamentals:</strong> Formal laws, mechanisms, and key definitions governing {t}.</li>
-    <li><strong>Variables &amp; Relationships:</strong> Primary parameters, units, and standard conditions relevant to problem solving.</li>
-    <li><strong>Common Exam Pitfalls:</strong> Edge cases, exceptions, and dimensional checks to verify under test conditions.</li>
-  </ul>
-  <h2>2. Structured Reference Matrix</h2>
-  <table>
-    <thead>
-      <tr><th>Dimension</th><th>Key Highlight</th><th>Application / Formula Note</th></tr>
-    </thead>
-    <tbody>
-      <tr><td>Foundations</td><td>Primary governing laws &amp; terminology</td><td>Verify definitions &amp; SI units before substitution</td></tr>
-      <tr><td>Mechanisms</td><td>Step-by-step cause and sequence</td><td>Trace state transitions sequentially</td></tr>
-      <tr><td>Practice &amp; PYQ</td><td>Numerical &amp; assertion-reason focus</td><td>Cross-check limiting conditions and exceptions</td></tr>
-    </tbody>
-  </table>
-  <h2>3. Quick Revision Checklist</h2>
-  <ul>
-    <li>Review diagrams, standard constants, and boundary cases for <strong>{t}</strong>.</li>
-    <li>Solve 5 timed multiple-choice numericals after reviewing this sheet.</li>
-  </ul>
-</body>
-</html>
-"#
-    )
-}
-
-fn build_structured_deck_outline(topic: &str) -> String {
-    format!(
-        "# {topic}\n\
-         - Comprehensive Local Study & Briefing Deck\n\
-         - Prepared offline via F.R.I.D.A.Y. + DeckCraft\n\n\
-         # Agenda & Objectives\n\
-         - Understand core definitions and foundational laws of {topic}\n\
-         - Examine key formulas, pathways, and comparison criteria\n\
-         - Highlight high-yield exam takeaways and practice focus\n\n\
-         # Core Concepts & Mechanisms\n\
-         - Fundamental principles governing {topic}\n\
-         - Primary variables, constraints, and boundary behavior\n\
-         - Step-by-step analytical breakdown\n\n\
-         # Key Formulas & Comparisons\n\
-         - Standard equations and units in SI convention\n\
-         - Limiting cases, exceptions, and common misconceptions\n\
-         - Structured comparison points for rapid recall\n\n\
-         # Summary & Action Checklist\n\
-         - Lock in core mechanisms and quantitative rules\n\
-         - Practice 5 applied problems to cement retention\n\
-         - Review mistakes and log active-recall flashcards\n"
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -701,18 +661,32 @@ mod tests {
             assert!(!ver.trim().is_empty());
         }
         if Path::new(r"C:\Program Files\ArtCraft\WordCraft\wordcraft-cli.exe").exists() {
-            let (docx, msg) = suite
-                .create_formatted_word_doc("Human Cardiac Cycle", &paths, false)
+            let (docx, msg, _) = suite
+                .create_formatted_artifact("the values of log", DocFormat::Docx, None, &paths, false, false, &|_, _| {})
                 .unwrap();
-            assert!(docx.exists() && std::fs::metadata(&docx).unwrap().len() > 500, "{}", msg);
+            assert!(docx.exists() && std::fs::metadata(&docx).unwrap().len() > 2000, "{}", msg);
+            let txt = suite.run_cli(CraftKind::WordCraft, &["text", &docx.to_string_lossy()]).unwrap();
+            assert!(txt.contains("0.3010"), "WordCraft CLI extracted: {}", txt);
+            doc_gen::assert_no_boilerplate(&txt).unwrap();
             let _ = std::fs::remove_file(&docx);
         }
         if Path::new(r"C:\Program Files\ArtCraft\DeckCraft\deckcraft-cli.exe").exists() {
-            let (deck, msg) = suite
-                .create_deckcraft_presentation("Electrochemistry Nernst", &paths, false)
+            let (deck, msg, _) = suite
+                .create_formatted_artifact("the values of log", DocFormat::Pptx, None, &paths, false, false, &|_, _| {})
                 .unwrap();
-            assert!(deck.exists() && std::fs::metadata(&deck).unwrap().len() > 500, "{}", msg);
+            assert!(deck.exists() && std::fs::metadata(&deck).unwrap().len() > 2000, "{}", msg);
+            let info = suite.run_cli(CraftKind::DeckCraft, &["info", &deck.to_string_lossy()]).unwrap();
+            assert!(info.contains("slides") || info.contains("Values"), "DeckCraft info: {}", info);
             let _ = std::fs::remove_file(&deck);
+        }
+        if Path::new(r"C:\Program Files\ArtCraft\GridCraft\gridcraft-cli.exe").exists() {
+            let (xlsx, msg, _) = suite
+                .create_formatted_artifact("the values of log", DocFormat::Xlsx, None, &paths, false, false, &|_, _| {})
+                .unwrap();
+            assert!(xlsx.exists() && std::fs::metadata(&xlsx).unwrap().len() > 1500, "{}", msg);
+            let chk = suite.run_cli(CraftKind::GridCraft, &["check", &xlsx.to_string_lossy()]).unwrap();
+            assert!(!chk.contains("FAIL"), "GridCraft oracle: {}", chk);
+            let _ = std::fs::remove_file(&xlsx);
         }
     }
 }
