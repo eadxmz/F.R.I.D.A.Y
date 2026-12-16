@@ -225,6 +225,7 @@ fn run_command_job(
     tts_w: &Option<Arc<voice::LocalTtsEngine>>,
     inbox_w: &Mutex<UiInbox>,
     hud_hwnd_raw: isize,
+    is_voice: bool,
 ) {
     if (cmd_text.eq_ignore_ascii_case("quit") || cmd_text.eq_ignore_ascii_case("exit"))
         && !core.study.is_locked()
@@ -254,6 +255,28 @@ fn run_command_job(
     };
     let outcome = match core.execute_command(effective_cmd, &progress_cb) {
         Ok(out) => {
+            if is_voice && out.status_line == "Chat reply ready" {
+                let is_unknown_entity_prompt = out
+                    .spoken_text
+                    .as_deref()
+                    .map(|s| {
+                        s.starts_with("Got it on '")
+                            || s.starts_with("I don't have a built-in command matching '")
+                    })
+                    .unwrap_or(false);
+                if is_unknown_entity_prompt {
+                    voice::log_voice_event(
+                        &core.paths,
+                        &format!("VOICE_IGNORED_NON_COMMAND (cmd=\"{}\")", effective_cmd),
+                    );
+                    hud_state_w.set_status(format!(
+                        "Didn't catch a command (\"{}\") — Listening...",
+                        effective_cmd
+                    ));
+                    post_ui(hud_hwnd_raw, hud::WM_APP_VOICE_RMS);
+                    return;
+                }
+            }
             if let Some(ref spoken) = out.spoken_text {
                 if let Some(ref engine) = tts_w {
                     let _ = engine.speak(spoken);
@@ -427,6 +450,7 @@ fn run() -> Result<()> {
                                     &tts_w,
                                     &inbox_w,
                                     hud_hwnd_raw,
+                                    false,
                                 );
                             }
                             WorkerJob::ExecVoice(raw_voice) => {
@@ -450,10 +474,19 @@ fn run() -> Result<()> {
                                     &tts_w,
                                     &inbox_w,
                                     hud_hwnd_raw,
+                                    true,
                                 );
                                 if voice_w_active_hint(&hud_state_w) {
-                                    hud_state_w.set_status("LISTENING (WASAPI 16kHz)...");
-                                    post_ui(hud_hwnd_raw, hud::WM_APP_VOICE_RMS);
+                                    // Preserve any "Didn't catch a command..." notice briefly only overwriting "Heard: ..." on real executions
+                                    let cur = hud_state_w
+                                        .inner
+                                        .lock()
+                                        .map(|g| g.status_text.clone())
+                                        .unwrap_or_default();
+                                    if !cur.starts_with("Didn't catch a command") {
+                                        hud_state_w.set_status("LISTENING (WASAPI 16kHz)...");
+                                        post_ui(hud_hwnd_raw, hud::WM_APP_VOICE_RMS);
+                                    }
                                 }
                             }
                             WorkerJob::ScreenOcr => {

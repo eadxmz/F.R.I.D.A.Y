@@ -1759,6 +1759,182 @@ impl AudioMixSpec {
     }
 }
 
+// Antialiased 7-tap Hamming-windowed low-pass FIR (~7 kHz @ 48 kHz) for clean decimation to 16 kHz.
+const LP_TAPS_7: [f32; 7] = [0.015, 0.068, 0.214, 0.406, 0.214, 0.068, 0.015];
+
+#[derive(Debug, Clone)]
+pub struct StreamResampler16k {
+    src_rate: u32,
+    history: Vec<f32>,
+    phase: f64,
+}
+
+impl StreamResampler16k {
+    pub fn new(src_rate: u32) -> Self {
+        Self {
+            src_rate: src_rate.max(8_000),
+            history: Vec::with_capacity(4096),
+            phase: 0.0,
+        }
+    }
+
+    pub fn process_packet(&mut self, mono_pkt: &[f32], out_i16: &mut Vec<i16>) {
+        out_i16.clear();
+        if mono_pkt.is_empty() {
+            return;
+        }
+        if self.src_rate == 16_000 {
+            out_i16.reserve(mono_pkt.len());
+            for &s in mono_pkt {
+                out_i16.push((s.clamp(-1.0, 1.0) * 32767.0).round() as i16);
+            }
+            return;
+        }
+
+        let prev_len = self.history.len();
+        self.history.extend_from_slice(mono_pkt);
+        let ratio = self.src_rate as f64 / 16_000.0;
+        let use_lp = self.src_rate >= 24_000;
+        let pad_margin = if use_lp { 3usize } else { 1usize };
+
+        // Leave a tiny right margin for causal symmetric FIR lookahead on the current packet
+        if self.history.len() <= pad_margin {
+            return;
+        }
+        let usable_end = self.history.len() - pad_margin;
+        let lp_sample = |hist: &[f32], center: usize| -> f32 {
+            if !use_lp || center < 3 || center + 3 >= hist.len() {
+                return hist[center];
+            }
+            let mut acc = 0.0f32;
+            for (k, &w) in LP_TAPS_7.iter().enumerate() {
+                acc += hist[center + k - 3] * w;
+            }
+            acc
+        };
+
+        let mut pos = if prev_len == 0 && use_lp {
+            self.phase.max(3.0)
+        } else {
+            self.phase
+        };
+        while pos + 1.0 < usable_end as f64 {
+            let i0 = pos.floor() as usize;
+            let i1 = i0 + 1;
+            let frac = (pos - i0 as f64) as f32;
+            let s0 = lp_sample(&self.history, i0);
+            let s1 = lp_sample(&self.history, i1);
+            let interp = s0 * (1.0 - frac) + s1 * frac;
+            out_i16.push((interp.clamp(-1.0, 1.0) * 32767.0).round() as i16);
+            pos += ratio;
+        }
+
+        // Retain just enough overlap (<= 6 samples) before next cursor `pos`
+        let consumed = (pos.floor() as usize).saturating_sub(3);
+        if consumed > 0 && consumed <= self.history.len() {
+            self.history.drain(..consumed);
+            self.phase = (pos - consumed as f64).max(3.0);
+        } else {
+            self.phase = pos;
+        }
+    }
+}
+
+/// Near-field adaptive Voice Activity Detector calibrated against noisy laptop rooms
+/// (ignores distant ~50cm speech while preserving close-mic plosives via 250ms pre-roll).
+#[derive(Debug, Clone)]
+pub struct NearFieldVad {
+    pub noise_floor: f32,
+    pub onset_streak: u8,
+    pub voiced_packets: u32,
+}
+
+impl Default for NearFieldVad {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl NearFieldVad {
+    pub fn new() -> Self {
+        Self {
+            noise_floor: 0.012,
+            onset_streak: 0,
+            voiced_packets: 0,
+        }
+    }
+
+    pub fn start_threshold(&self) -> f32 {
+        (self.noise_floor * 2.6).max(0.028)
+    }
+
+    pub fn hold_threshold(&self) -> f32 {
+        (self.noise_floor * 1.65).max(0.016)
+    }
+
+    pub fn update_ambient_idle(&mut self, packet_rms: f32) {
+        if packet_rms <= self.start_threshold() {
+            let rate = if packet_rms < self.noise_floor { 0.12 } else { 0.02 };
+            self.noise_floor = (self.noise_floor * (1.0 - rate) + packet_rms * rate).clamp(0.006, 0.032);
+        }
+    }
+
+    /// Evaluates one 10-20ms packet. Returns `(should_start, is_hold_voiced)`.
+    pub fn step_packet(&mut self, in_speech: bool, packet_rms: f32, zcr: f32, tts_echo_guard: bool) -> (bool, bool) {
+        if tts_echo_guard {
+            if !in_speech {
+                self.onset_streak = 0;
+            }
+            return (false, false);
+        }
+        if !in_speech {
+            let zcr_ok = (0.015..=0.48).contains(&zcr);
+            if packet_rms > self.start_threshold() && zcr_ok {
+                self.onset_streak = self.onset_streak.saturating_add(1);
+                if self.onset_streak >= 2 {
+                    self.onset_streak = 0;
+                    self.voiced_packets = 2;
+                    return (true, true);
+                }
+            } else {
+                self.onset_streak = 0;
+                self.update_ambient_idle(packet_rms);
+            }
+            (false, false)
+        } else {
+            let zcr_ok = (0.01..=0.52).contains(&zcr);
+            let voiced = packet_rms > self.hold_threshold() && zcr_ok;
+            if voiced {
+                self.voiced_packets = self.voiced_packets.saturating_add(1);
+            }
+            (false, voiced)
+        }
+    }
+
+    pub fn accept_utterance(&self, pcm_16k: &[i16], post_rms: f32) -> Result<(), String> {
+        let peak = pcm_16k.iter().map(|&s| s.saturating_abs()).max().unwrap_or(0);
+        let min_rms = (self.noise_floor * 1.75).max(0.019);
+        if pcm_16k.len() < 6_400 {
+            return Err(format!("too_short (samples={})", pcm_16k.len()));
+        }
+        if self.voiced_packets < 5 {
+            return Err(format!("transient_noise (voiced_pkts={})", self.voiced_packets));
+        }
+        if post_rms < min_rms || peak < 1_100 {
+            return Err(format!(
+                "far_field_or_quiet (post_rms={:.4}<{:.4}, peak={}, floor={:.4})",
+                post_rms, min_rms, peak, self.noise_floor
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn reset_utterance(&mut self) {
+        self.onset_streak = 0;
+        self.voiced_packets = 0;
+    }
+}
+
 pub fn decode_packet_to_mono_f32(raw_bytes: &[u8], num_frames: usize, spec: &AudioMixSpec, out_mono: &mut Vec<f32>) {
     out_mono.clear();
     if num_frames == 0 || raw_bytes.is_empty() {
@@ -1769,10 +1945,43 @@ pub fn decode_packet_to_mono_f32(raw_bytes: &[u8], num_frames: usize, spec: &Aud
     let avail_frames = num_frames.min(raw_bytes.len() / frame_stride);
     out_mono.reserve(avail_frames);
 
+    // Check dual-mic anti-phase arrays (inverted Ch1 would partially cancel speech if averaged!)
+    let mut use_ch0_only = false;
+    if spec.is_float && spec.bits_per_sample == 32 && ch == 2 && avail_frames >= 16 {
+        let mut dot = 0.0f32;
+        let mut e0 = 0.0f32;
+        let mut e1 = 0.0f32;
+        for f in 0..avail_frames.min(128) {
+            let base = f * frame_stride;
+            if base + 8 <= raw_bytes.len() {
+                let l = f32::from_le_bytes([raw_bytes[base], raw_bytes[base + 1], raw_bytes[base + 2], raw_bytes[base + 3]]);
+                let r = f32::from_le_bytes([raw_bytes[base + 4], raw_bytes[base + 5], raw_bytes[base + 6], raw_bytes[base + 7]]);
+                if l.is_finite() && r.is_finite() {
+                    dot += l * r;
+                    e0 += l * l;
+                    e1 += r * r;
+                }
+            }
+        }
+        let geom = (e0 * e1).sqrt();
+        if geom > 1e-6 && dot < -0.25 * geom {
+            use_ch0_only = true;
+        } else if e0 > 1e-6 && e1 < e0 * 0.02 {
+            // Single wired left channel in 2ch container -> avoid halving gain by mixing silent Ch1
+            use_ch0_only = true;
+        }
+    }
+
     for f in 0..avail_frames {
         let base = f * frame_stride;
         let mut sum = 0.0f32;
         if spec.is_float && spec.bits_per_sample == 32 {
+            if use_ch0_only && base + 4 <= raw_bytes.len() {
+                let v = f32::from_le_bytes([raw_bytes[base], raw_bytes[base + 1], raw_bytes[base + 2], raw_bytes[base + 3]]);
+                let val = if v.is_finite() { v.clamp(-1.0, 1.0) } else { 0.0 };
+                out_mono.push(val);
+                continue;
+            }
             for c in 0..ch {
                 let off = base + c * 4;
                 if off + 4 <= raw_bytes.len() {
@@ -1824,7 +2033,9 @@ pub fn decode_packet_to_mono_f32(raw_bytes: &[u8], num_frames: usize, spec: &Aud
     }
 }
 
-/// Converts arbitrary mono f32 audio at `src_rate` Hz into `16,000 Hz` signed 16-bit mono PCM.
+/// Converts arbitrary mono f32 audio at `src_rate` Hz into `16,000 Hz` signed 16-bit mono PCM
+/// using a 7-tap anti-aliasing low-pass FIR when downsampling from >= 24 kHz.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn resample_mono_f32_to_16k_i16(mono_in: &[f32], src_rate: u32, out_i16: &mut Vec<i16>) {
     out_i16.clear();
     if mono_in.is_empty() {
@@ -1837,6 +2048,17 @@ pub fn resample_mono_f32_to_16k_i16(mono_in: &[f32], src_rate: u32, out_i16: &mu
         }
         return;
     }
+    let use_lp = src_rate >= 24_000;
+    let lp_sample = |idx: usize| -> f32 {
+        if !use_lp || idx < 3 || idx + 3 >= mono_in.len() {
+            return mono_in[idx];
+        }
+        let mut acc = 0.0f32;
+        for (k, &w) in LP_TAPS_7.iter().enumerate() {
+            acc += mono_in[idx + k - 3] * w;
+        }
+        acc
+    };
     let ratio = src_rate as f64 / 16_000.0;
     let out_len = ((mono_in.len() as f64) / ratio).floor().max(1.0) as usize;
     out_i16.reserve(out_len);
@@ -1845,11 +2067,14 @@ pub fn resample_mono_f32_to_16k_i16(mono_in: &[f32], src_rate: u32, out_i16: &mu
         let i0 = (src_pos.floor() as usize).min(mono_in.len() - 1);
         let i1 = (i0 + 1).min(mono_in.len() - 1);
         let frac = (src_pos - i0 as f64) as f32;
-        let interp = mono_in[i0] * (1.0 - frac) + mono_in[i1] * frac;
+        let s0 = lp_sample(i0);
+        let s1 = lp_sample(i1);
+        let interp = s0 * (1.0 - frac) + s1 * frac;
         out_i16.push((interp.clamp(-1.0, 1.0) * 32767.0).round() as i16);
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn convert_wasapi_packet_to_16k_mono(
     raw_bytes: &[u8],
     num_frames: usize,
@@ -2336,6 +2561,8 @@ unsafe fn run_native_wasapi_producer(
     let handles = [audio_ev, stop_handle];
 
     let mut detector = MfccWakeDetector::new(Vec::new());
+    let mut vad = NearFieldVad::new();
+    let mut stream_resampler = StreamResampler16k::new(mix_spec.sample_rate);
     let mut pre_roll: VecDeque<i16> = VecDeque::with_capacity(4800);
     let pre_roll_cap = 4_000usize; // 250ms @ 16kHz captures initial consonants like "o-" in "open zen"!
     let mut speech_buf: Vec<i16> = Vec::with_capacity(16_000 * 8);
@@ -2380,18 +2607,17 @@ unsafe fn run_native_wasapi_producer(
             let packet_rms = if !is_silent && num_frames > 0 {
                 let byte_len = num_frames as usize * mix_spec.block_align as usize;
                 let raw_slice = std::slice::from_raw_parts(data_ptr as *const u8, byte_len);
-                let rms_converted = convert_wasapi_packet_to_16k_mono(
-                    raw_slice,
-                    num_frames as usize,
-                    &mix_spec,
-                    &mut mono_scratch,
-                    &mut conv_i16,
-                    &mut conv_f32,
-                );
+                decode_packet_to_mono_f32(raw_slice, num_frames as usize, &mix_spec, &mut mono_scratch);
+                stream_resampler.process_packet(&mono_scratch, &mut conv_i16);
+                conv_f32.clear();
+                conv_f32.reserve(conv_i16.len());
+                for &s in &conv_i16 {
+                    conv_f32.push(s as f32 / 32768.0);
+                }
                 if conv_i16.iter().any(|&s| s != 0) {
                     any_nonzero_seen = true;
                 }
-                rms_converted
+                MfccWakeDetector::compute_rms(&conv_f32)
             } else {
                 let n16 = ((num_frames as f64 * 16_000.0) / mix_spec.sample_rate as f64).round().max(1.0) as usize;
                 conv_i16.clear();
@@ -2426,9 +2652,9 @@ unsafe fn run_native_wasapi_producer(
             }
             let _ = detector.push_frame(&conv_f32);
 
-            // Prevent self-hearing TTS speaker output from triggering false utterances unless human speaks loudly
-            let tts_echo_guard = tts_active && packet_rms < 0.06;
-            let vad_voiced = !tts_echo_guard && packet_rms > 0.015 && (0.01..=0.52).contains(&zcr);
+            // Prevent self-hearing TTS speaker output + distant 50cm conversation from triggering STT
+            let tts_echo_guard = tts_active && packet_rms < 0.065;
+            let (vad_start, vad_voiced) = vad.step_packet(in_speech, packet_rms, zcr, tts_echo_guard);
 
             if !in_speech {
                 for &s in &conv_i16 {
@@ -2437,7 +2663,7 @@ unsafe fn run_native_wasapi_producer(
                     }
                     pre_roll.push_back(s);
                 }
-                if vad_voiced {
+                if vad_start {
                     in_speech = true;
                     speech_started_at = Instant::now();
                     last_voice_at = Instant::now();
@@ -2446,7 +2672,13 @@ unsafe fn run_native_wasapi_producer(
                     speech_buf.extend_from_slice(&conv_i16);
                     log_voice_event(
                         paths,
-                        &format!("VAD_SPEECH_START (post_rms={:.4}, zcr={:.3})", packet_rms, zcr),
+                        &format!(
+                            "VAD_SPEECH_START (post_rms={:.4}, zcr={:.3}, floor={:.4}, thresh={:.4})",
+                            packet_rms,
+                            zcr,
+                            vad.noise_floor,
+                            vad.start_threshold()
+                        ),
                     );
                     on_status("LISTENING (Speech detected)...".to_string());
                 }
@@ -2456,30 +2688,36 @@ unsafe fn run_native_wasapi_producer(
                     last_voice_at = Instant::now();
                 }
 
-                let silence_elapsed = last_voice_at.elapsed() >= Duration::from_millis(550);
+                let silence_elapsed = last_voice_at.elapsed() >= Duration::from_millis(520);
                 let max_len_hit = speech_buf.len() >= 16_000 * 10;
                 if silence_elapsed || max_len_hit {
                     let duration_ms = speech_started_at.elapsed().as_millis() as u64;
                     let post_rms = compute_rms_i16(&speech_buf);
-                    if speech_buf.len() >= 3520 && post_rms > 0.002 {
-                        log_voice_event(
-                            paths,
-                            &format!(
-                                "VAD_SPEECH_END (duration_ms={}, samples_16k={}, post_rms={:.4})",
+                    match vad.accept_utterance(&speech_buf, post_rms) {
+                        Ok(()) => {
+                            log_voice_event(
+                                paths,
+                                &format!(
+                                    "VAD_SPEECH_END (duration_ms={}, samples_16k={}, post_rms={:.4}, voiced_pkts={})",
+                                    duration_ms,
+                                    speech_buf.len(),
+                                    post_rms,
+                                    vad.voiced_packets
+                                ),
+                            );
+                            let job = UtteranceJob {
+                                pcm_16k: std::mem::take(&mut speech_buf),
+                                post_rms,
                                 duration_ms,
-                                speech_buf.len(),
-                                post_rms
-                            ),
-                        );
-                        let job = UtteranceJob {
-                            pcm_16k: std::mem::take(&mut speech_buf),
-                            post_rms,
-                            duration_ms,
-                        };
-                        let _ = utt_tx.try_send(job);
-                    } else {
-                        speech_buf.clear();
+                            };
+                            let _ = utt_tx.try_send(job);
+                        }
+                        Err(reason) => {
+                            log_voice_event(paths, &format!("VAD_REJECT_FAR_FIELD ({})", reason));
+                            speech_buf.clear();
+                        }
                     }
+                    vad.reset_utterance();
                     in_speech = false;
                     pre_roll.clear();
                 }
@@ -2537,10 +2775,10 @@ fn transcribe_pcm_16k(
 }
 
 fn prepare_sapi_padded_pcm(pcm_i16: &[i16]) -> Vec<i16> {
-    // 1. Auto-gain normalize quiet laptop mics safely toward peak ~18000 (max 12x) so SAPI acoustic model hears crisp speech
+    // 1. Modest AGC leveling (capped at 3.5x — never amplify distant background room whispers +21 dB!)
     let peak = pcm_i16.iter().map(|&s| s.saturating_abs() as i32).max().unwrap_or(0);
-    let gain = if peak > 180 && peak < 14_000 {
-        (18_000.0 / peak as f32).min(12.0)
+    let gain = if peak > 450 && peak < 16_000 {
+        (16_000.0 / peak as f32).min(3.5)
     } else {
         1.0
     };
@@ -2620,25 +2858,258 @@ fn add_sapi_phrase(
     }
 }
 
+pub fn is_known_single_word_voice_cmd(word: &str) -> bool {
+    matches!(
+        word.trim().to_ascii_lowercase().as_str(),
+        "hi" | "hey"
+            | "hello"
+            | "wassup"
+            | "sup"
+            | "yo"
+            | "thanks"
+            | "pause"
+            | "unpause"
+            | "resume"
+            | "play"
+            | "mute"
+            | "unmute"
+            | "skip"
+            | "health"
+            | "quit"
+            | "exit"
+            | "lock"
+            | "sleep"
+            | "clip"
+            | "ip"
+            | "ocr"
+            | "suggest"
+    )
+}
+
+#[derive(Debug, Clone)]
+struct SapiCandidate {
+    text: String,
+    #[cfg(test)]
+    grammar_id: u64,
+    rule_conf: i8,
+    elem_conf: f32,
+    is_final: bool,
+}
+
+unsafe fn inspect_sapi_result(result: &ISpRecoResult, is_final: bool) -> Option<SapiCandidate> {
+    let mut ptext = windows::core::PWSTR::null();
+    let mut attrs = 0u8;
+    let text = if result
+        .GetText(0xFFFF_FFFF, 0xFFFF_FFFF, true, &mut ptext, Some(&mut attrs))
+        .is_ok()
+        && !ptext.is_null()
+    {
+        let txt = ptext.to_string().unwrap_or_default();
+        CoTaskMemFree(Some(ptext.0 as *const core::ffi::c_void));
+        txt.trim().to_string()
+    } else {
+        String::new()
+    };
+
+    #[cfg(test)]
+    let mut grammar_id = 0u64;
+    let mut rule_conf = -1i8;
+    let mut elem_conf = -1.0f32;
+    if let Ok(pphrase) = result.GetPhrase() {
+        if !pphrase.is_null() {
+            let base = &(*pphrase).Base;
+            #[cfg(test)]
+            {
+                grammar_id = base.ullGrammarID;
+            }
+            rule_conf = base.Rule.Confidence;
+            let n = base.Rule.ulCountOfElements as usize;
+            if !base.pElements.is_null() && n > 0 {
+                let mut sum = 0.0f32;
+                let mut cnt = 0usize;
+                for idx in 0..n.min(32) {
+                    let elem = &*base.pElements.add(idx);
+                    if elem.SREngineConfidence.is_finite() && elem.SREngineConfidence >= 0.0 {
+                        sum += elem.SREngineConfidence;
+                        cnt += 1;
+                    }
+                }
+                if cnt > 0 {
+                    elem_conf = (sum / cnt as f32).clamp(0.0, 1.0);
+                }
+            }
+            if elem_conf < 0.0 && base.Rule.SREngineConfidence.is_finite() && base.Rule.SREngineConfidence >= 0.0 {
+                elem_conf = base.Rule.SREngineConfidence.clamp(0.0, 1.0);
+            }
+            CoTaskMemFree(Some(pphrase as *const core::ffi::c_void));
+        }
+    }
+
+    if text.is_empty() {
+        None
+    } else {
+        Some(SapiCandidate {
+            text,
+            #[cfg(test)]
+            grammar_id,
+            rule_conf,
+            elem_conf,
+            is_final,
+        })
+    }
+}
+
+fn starts_with_assistant_starter(text: &str) -> bool {
+    let first = text
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .trim_matches(|c: char| !c.is_ascii_alphanumeric())
+        .to_ascii_lowercase();
+    matches!(
+        first.as_str(),
+        "what" | "who"
+            | "where"
+            | "when"
+            | "why"
+            | "how"
+            | "explain"
+            | "define"
+            | "search"
+            | "find"
+            | "solve"
+            | "calculate"
+            | "evaluate"
+            | "differentiate"
+            | "integrate"
+            | "factor"
+            | "balance"
+            | "open"
+            | "launch"
+            | "close"
+            | "focus"
+            | "make"
+            | "create"
+            | "generate"
+            | "write"
+            | "play"
+            | "pause"
+            | "unpause"
+            | "resume"
+            | "skip"
+            | "mute"
+            | "unmute"
+            | "enable"
+            | "disable"
+            | "lock"
+            | "study"
+            | "namaz"
+            | "tell"
+            | "show"
+            | "hey"
+            | "hi"
+            | "hello"
+            | "friday"
+            | "please"
+    )
+}
+
 pub fn recognize_pcm_offline_sapi(
     pcm_i16: &[i16],
     grammar_terms: &[String],
 ) -> Result<Option<SttOutcome>> {
-    if pcm_i16.is_empty() {
+    if pcm_i16.is_empty() || compute_rms_i16(pcm_i16) < 0.008 {
         return Ok(None);
     }
     let padded = prepare_sapi_padded_pcm(pcm_i16);
 
     unsafe {
         let _com_guard = ComApartmentGuard::enter_mta();
-        recognize_sapi_inner(&padded, grammar_terms)
+
+        // Stage 1: Pure Command & Control grammar FIRST (no 60k-word Dictation hijacking "open zen" -> "solve cents"!)
+        if let Some(cand) = recognize_sapi_stage(&padded, grammar_terms, false)? {
+            let eff_conf = if cand.elem_conf >= 0.0 {
+                cand.elem_conf
+            } else if cand.rule_conf > 0 {
+                0.88
+            } else if cand.rule_conf == 0 {
+                0.72
+            } else {
+                0.30
+            };
+            #[cfg(test)]
+            eprintln!(
+                "[SAPI-CFG] text={:?} grammar={} rule_conf={} elem_conf={:.3} eff={:.3} final={}",
+                cand.text, cand.grammar_id, cand.rule_conf, cand.elem_conf, eff_conf, cand.is_final
+            );
+            let bare_filler = matches!(
+                cand.text.trim().to_ascii_lowercase().as_str(),
+                "could you" | "can you" | "would you" | "will you" | "please" | "friday" | "hey friday" | "ok friday" | "okay friday"
+            );
+            // Accept CFG when SAPI reports SP_NORMAL_CONFIDENCE+ (rule_conf >= 0) and solid acoustic match,
+            // while rejecting low-confidence partial hypotheses (`rule_conf == -1` / bare fillers like "could you")!
+            let accept_cfg = !bare_filler
+                && cand.rule_conf >= 0
+                && if cand.is_final {
+                    eff_conf >= 0.42
+                } else {
+                    eff_conf >= 0.45
+                };
+            if accept_cfg {
+                return Ok(Some(SttOutcome {
+                    raw_text: cand.text,
+                    confidence: eff_conf,
+                    engine: "sapi-5.4-cfg",
+                }));
+            }
+        }
+
+        // Stage 2: High-confidence open Dictation ONLY for substantive near-field speech (>= 650ms & good RMS)
+        let raw_rms = compute_rms_i16(pcm_i16);
+        if pcm_i16.len() < 10_400 || raw_rms < 0.020 {
+            return Ok(None);
+        }
+        if let Some(cand) = recognize_sapi_stage(&padded, grammar_terms, true)? {
+            let eff_conf = if cand.elem_conf >= 0.0 {
+                cand.elem_conf
+            } else if cand.rule_conf > 0 {
+                0.85
+            } else if cand.rule_conf == 0 {
+                0.65
+            } else {
+                0.25
+            };
+            let words = cand.text.split_whitespace().count();
+            #[cfg(test)]
+            eprintln!(
+                "[SAPI-DICT] text={:?} grammar={} rule_conf={} elem_conf={:.3} eff={:.3} final={} words={}",
+                cand.text, cand.grammar_id, cand.rule_conf, cand.elem_conf, eff_conf, cand.is_final, words
+            );
+            let single_ok = words > 1
+                || is_known_single_word_voice_cmd(&cand.text)
+                || normalize_spoken_command(&cand.text, grammar_terms) != cand.text.to_ascii_lowercase();
+            let conf_or_intent_ok = eff_conf >= 0.32 || (words >= 2 && starts_with_assistant_starter(&cand.text));
+            let accept_dict = cand.is_final
+                && cand.rule_conf >= 0
+                && single_ok
+                && conf_or_intent_ok;
+            if accept_dict {
+                return Ok(Some(SttOutcome {
+                    raw_text: cand.text,
+                    confidence: eff_conf,
+                    engine: "sapi-5.4-dict",
+                }));
+            }
+        }
+        Ok(None)
     }
 }
 
-unsafe fn recognize_sapi_inner(
+unsafe fn recognize_sapi_stage(
     padded_i16: &[i16],
     grammar_terms: &[String],
-) -> Result<Option<SttOutcome>> {
+    use_dictation: bool,
+) -> Result<Option<SapiCandidate>> {
     let pcm_bytes: &[u8] = std::slice::from_raw_parts(
         padded_i16.as_ptr() as *const u8,
         std::mem::size_of_val(padded_i16),
@@ -2690,93 +3161,100 @@ unsafe fn recognize_sapi_inner(
     ctx.SetNotifyWin32Event()
         .context("ISpRecoContext::SetNotifyWin32Event")?;
 
-    // Build 3-stage Command-and-Control graph: [optional filler] -> <core command> -> [optional suffix]
-    // so both bare commands ("open zen") and natural speech ("please open chrome now") match FridayCmd!
-    let grammar: ISpRecoGrammar = ctx.CreateGrammar(1).context("CreateGrammar(1)")?;
-    let mut rule_handle = SPSTATEHANDLE::default();
-    let rule_name: Vec<u16> = "FridayCmd\0".encode_utf16().collect();
-    if grammar
-        .GetRule(
-            PCWSTR(rule_name.as_ptr()),
-            1,
-            (SPRAF_TopLevel.0 | SPRAF_Active.0) as u32,
-            true,
-            &mut rule_handle,
-        )
-        .is_ok()
-    {
-        let mut core_start = SPSTATEHANDLE::default();
-        let mut core_end = SPSTATEHANDLE::default();
-        let graph_ok = grammar.CreateNewState(rule_handle, &mut core_start).is_ok()
-            && grammar.CreateNewState(core_start, &mut core_end).is_ok();
+    // Build either strict 3-stage Command-and-Control graph (Stage 1) or isolated Dictation (Stage 2)
+    // so 60k Dictation noise never steals short commands like "open zen"!
+    let mut cfg_grammar: Option<ISpRecoGrammar> = None;
+    let mut dict_grammar: Option<ISpRecoGrammar> = None;
 
-        let (cmd_from, cmd_to) = if graph_ok {
-            // Optional prefix transitions (including epsilon "")
-            for prefix in [
-                "",
-                "friday",
-                "hey friday",
-                "ok friday",
-                "okay friday",
-                "hi friday",
-                "yo friday",
-                "please",
-                "can you",
-                "could you",
-                "hey",
-            ] {
-                add_sapi_phrase(&grammar, rule_handle, core_start, prefix);
-            }
-            // Optional suffix transitions (including epsilon "")
-            for suffix in ["", "please", "now", "for me", "thanks"] {
-                add_sapi_phrase(&grammar, core_end, SPSTATEHANDLE::default(), suffix);
-            }
-            (core_start, core_end)
-        } else {
-            (rule_handle, SPSTATEHANDLE::default())
-        };
+    if !use_dictation {
+        let grammar: ISpRecoGrammar = ctx.CreateGrammar(1).context("CreateGrammar(1)")?;
+        let mut rule_handle = SPSTATEHANDLE::default();
+        let rule_name: Vec<u16> = "FridayCmd\0".encode_utf16().collect();
+        if grammar
+            .GetRule(
+                PCWSTR(rule_name.as_ptr()),
+                1,
+                (SPRAF_TopLevel.0 | SPRAF_Active.0) as u32,
+                true,
+                &mut rule_handle,
+            )
+            .is_ok()
+        {
+            let mut core_start = SPSTATEHANDLE::default();
+            let mut core_end = SPSTATEHANDLE::default();
+            let graph_ok = grammar.CreateNewState(rule_handle, &mut core_start).is_ok()
+                && grammar.CreateNewState(core_start, &mut core_end).is_ok();
 
-        let static_cmds = [
-            "open zen", "open zen browser", "open chrome", "open edge", "open firefox", "open code", "open vscode",
-            "open notepad", "open calculator", "open explorer", "open terminal",
-            "open wordcraft", "open deckcraft", "open gridcraft", "open pdfcraft", "open filmcraft",
-            "launch zen", "launch chrome", "close zen", "focus zen",
-            "enable study mode", "disable study mode", "study mode", "study stats", "lock in",
-            "i am back", "already done", "going now", "namaz times",
-            "voice status", "voice test", "stop speaking", "stop talking", "pause talking",
-            "pause", "resume", "play", "mute", "unmute", "volume up", "volume down",
-            "skip intro", "skip op", "next episode", "health", "trim ram",
-            "take screenshot", "organize downloads", "dark mode", "light mode",
-            "solve screen", "analyze code", "game mode", "list plugins",
-            "hey", "hi", "hello", "wassup", "how are you", "what time is it", "tell me a joke",
-            "solve six plus seven", "jump to fourteen twenty five",
-        ];
-        for phrase in static_cmds {
-            add_sapi_phrase(&grammar, cmd_from, cmd_to, phrase);
+            let (cmd_from, cmd_to) = if graph_ok {
+                for prefix in [
+                    "",
+                    "friday",
+                    "hey friday",
+                    "ok friday",
+                    "okay friday",
+                    "hi friday",
+                    "yo friday",
+                    "please",
+                    "can you",
+                    "could you",
+                    "hey",
+                ] {
+                    add_sapi_phrase(&grammar, rule_handle, core_start, prefix);
+                }
+                for suffix in ["", "please", "now", "for me", "thanks"] {
+                    add_sapi_phrase(&grammar, core_end, SPSTATEHANDLE::default(), suffix);
+                }
+                (core_start, core_end)
+            } else {
+                (rule_handle, SPSTATEHANDLE::default())
+            };
+
+            let static_cmds = [
+                "zen", "open zen", "open zen browser", "launch zen", "close zen", "focus zen", "switch to zen",
+                "chrome", "open chrome", "launch chrome", "close chrome", "focus chrome",
+                "open edge", "open firefox", "open code", "open vscode",
+                "open notepad", "open calculator", "open explorer", "open terminal",
+                "open wordcraft", "open deckcraft", "open gridcraft", "open pdfcraft", "open filmcraft",
+                "enable study mode", "disable study mode", "study mode", "study stats", "lock in",
+                "i am back", "already done", "going now", "namaz times",
+                "voice status", "voice test", "stop speaking", "stop talking", "pause talking", "resume talking",
+                "pause", "unpause", "resume", "play", "mute", "unmute", "volume up", "volume down",
+                "skip intro", "skip op", "next episode", "health", "trim ram",
+                "take screenshot", "organize downloads", "dark mode", "light mode",
+                "solve screen", "analyze code", "game mode", "list plugins",
+                "hey", "hi", "hello", "wassup", "how are you", "what time is it", "tell me a joke",
+                "solve six plus seven", "jump to fourteen twenty five",
+            ];
+            for phrase in static_cmds {
+                add_sapi_phrase(&grammar, cmd_from, cmd_to, phrase);
+            }
+
+            for term in grammar_terms.iter().take(120) {
+                let clean: String = term
+                    .trim()
+                    .to_lowercase()
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || *c == ' ')
+                    .collect();
+                let clean = clean.trim();
+                if clean.is_empty() || clean.len() > 28 {
+                    continue;
+                }
+                add_sapi_phrase(&grammar, cmd_from, cmd_to, clean);
+                add_sapi_phrase(&grammar, cmd_from, cmd_to, &format!("open {}", clean));
+                add_sapi_phrase(&grammar, cmd_from, cmd_to, &format!("launch {}", clean));
+                add_sapi_phrase(&grammar, cmd_from, cmd_to, &format!("close {}", clean));
+            }
+            let _ = grammar.Commit(0);
+            let _ = grammar.SetRuleState(PCWSTR(rule_name.as_ptr()), std::ptr::null_mut(), SPRS_ACTIVE);
         }
-
-        for term in grammar_terms.iter().take(120) {
-            let clean: String = term
-                .trim()
-                .to_lowercase()
-                .chars()
-                .filter(|c| c.is_ascii_alphanumeric() || *c == ' ')
-                .collect();
-            let clean = clean.trim();
-            if clean.is_empty() || clean.len() > 28 {
-                continue;
-            }
-            add_sapi_phrase(&grammar, cmd_from, cmd_to, clean);
-            add_sapi_phrase(&grammar, cmd_from, cmd_to, &format!("open {}", clean));
-            add_sapi_phrase(&grammar, cmd_from, cmd_to, &format!("launch {}", clean));
+        cfg_grammar = Some(grammar);
+    } else {
+        let dg: ISpRecoGrammar = ctx.CreateGrammar(2).context("CreateGrammar(2)")?;
+        if dg.LoadDictation(PCWSTR::null(), SPLO_STATIC).is_ok() {
+            let _ = dg.SetDictationState(SPRS_ACTIVE);
         }
-        let _ = grammar.Commit(0);
-        let _ = grammar.SetRuleState(PCWSTR(rule_name.as_ptr()), std::ptr::null_mut(), SPRS_ACTIVE);
-    }
-
-    let dict_grammar: ISpRecoGrammar = ctx.CreateGrammar(2).context("CreateGrammar(2)")?;
-    if dict_grammar.LoadDictation(PCWSTR::null(), SPLO_STATIC).is_ok() {
-        let _ = dict_grammar.SetDictationState(SPRS_ACTIVE);
+        dict_grammar = Some(dg);
     }
 
     recognizer
@@ -2784,10 +3262,9 @@ unsafe fn recognize_sapi_inner(
         .context("ISpRecognizer::SetInput")?;
     let _ = recognizer.SetRecoState(SPRST_ACTIVE);
 
-    let deadline = Instant::now() + Duration::from_millis(2600);
-    let mut best_final = String::new();
-    let mut best_hypo = String::new();
-    let mut is_final_match = false;
+    let deadline = Instant::now() + Duration::from_millis(2400);
+    let mut best_final: Option<SapiCandidate> = None;
+    let mut best_hypo: Option<SapiCandidate> = None;
 
     while Instant::now() < deadline {
         let _ = ctx.WaitForNotifyEvent(150);
@@ -2797,67 +3274,28 @@ unsafe fn recognize_sapi_inner(
             let eid = ev._bitfield & 0xFFFF;
             if (eid == SPEI_RECOGNITION.0 || eid == SPEI_HYPOTHESIS.0) && ev.lParam.0 != 0 {
                 let result = ISpRecoResult::from_raw(ev.lParam.0 as *mut core::ffi::c_void);
-                let mut ptext = windows::core::PWSTR::null();
-                let mut attrs = 0u8;
-                if result
-                    .GetText(0xFFFF_FFFF, 0xFFFF_FFFF, true, &mut ptext, Some(&mut attrs))
-                    .is_ok()
-                    && !ptext.is_null()
-                {
-                    let txt = ptext.to_string().unwrap_or_default();
-                    CoTaskMemFree(Some(ptext.0 as *const core::ffi::c_void));
-                    let tclean = txt.trim();
-                    if !tclean.is_empty() {
-                        if eid == SPEI_RECOGNITION.0 {
-                            best_final = tclean.to_string();
-                            is_final_match = true;
-                        } else if tclean.len() >= best_hypo.len() {
-                            best_hypo = tclean.to_string();
-                        }
+                let is_final = eid == SPEI_RECOGNITION.0;
+                if let Some(cand) = inspect_sapi_result(&result, is_final) {
+                    if is_final {
+                        best_final = Some(cand);
+                    } else if best_hypo.as_ref().map(|h| cand.elem_conf >= h.elem_conf).unwrap_or(true) {
+                        best_hypo = Some(cand);
                     }
                 }
             } else if eid == SPEI_FALSE_RECOGNITION.0 && ev.lParam.0 != 0 {
-                // Release lParam ownership cleanly
-                let result = ISpRecoResult::from_raw(ev.lParam.0 as *mut core::ffi::c_void);
-                if best_final.is_empty() && best_hypo.is_empty() {
-                    let mut ptext = windows::core::PWSTR::null();
-                    let mut attrs = 0u8;
-                    if result
-                        .GetText(0xFFFF_FFFF, 0xFFFF_FFFF, true, &mut ptext, Some(&mut attrs))
-                        .is_ok()
-                        && !ptext.is_null()
-                    {
-                        let txt = ptext.to_string().unwrap_or_default();
-                        CoTaskMemFree(Some(ptext.0 as *const core::ffi::c_void));
-                        if !txt.trim().is_empty() {
-                            best_hypo = txt.trim().to_string();
-                        }
-                    }
-                }
+                // Release lParam COM ownership cleanly and NEVER promote false recognitions into commands!
+                let _result = ISpRecoResult::from_raw(ev.lParam.0 as *mut core::ffi::c_void);
             } else if eid == SPEI_END_SR_STREAM.0 {
-                let chosen = if !best_final.is_empty() { best_final } else { best_hypo };
-                if chosen.is_empty() {
-                    return Ok(None);
-                }
-                return Ok(Some(SttOutcome {
-                    raw_text: chosen,
-                    confidence: if is_final_match { 0.85 } else { 0.55 },
-                    engine: "sapi-5.4-offline",
-                }));
+                drop(cfg_grammar);
+                drop(dict_grammar);
+                return Ok(best_final.or(best_hypo));
             }
         }
     }
 
-    let chosen = if !best_final.is_empty() { best_final } else { best_hypo };
-    if chosen.is_empty() {
-        Ok(None)
-    } else {
-        Ok(Some(SttOutcome {
-            raw_text: chosen,
-            confidence: if is_final_match { 0.80 } else { 0.50 },
-            engine: "sapi-5.4-offline",
-        }))
-    }
+    drop(cfg_grammar);
+    drop(dict_grammar);
+    Ok(best_final.or(best_hypo))
 }
 
 #[cfg(feature = "local-whisper")]
@@ -3213,6 +3651,7 @@ mod tests {
         for (spoken, expected) in [
             ("Please open chrome now.", "open chrome"),
             ("Open zen.", "open zen"),
+            ("Hey Friday, open zen please.", "open zen"),
         ] {
             let raw_pcm = synthesize_piper_raw_pcm(&pp, spoken).unwrap();
             let frames = raw_pcm.len() / 2;
@@ -3239,5 +3678,102 @@ mod tests {
                 expected, spoken, stt.raw_text, norm
             );
         }
+
+        // Unrelated background chatter ("Natasha went outside to get coffee.") must NOT trigger a command!
+        let chatter_raw = synthesize_piper_raw_pcm(&pp, "Natasha went outside to get coffee.").unwrap();
+        let mut chatter_mono = Vec::new();
+        let mut chatter_16k = Vec::new();
+        let mut chatter_f32 = Vec::new();
+        let _ = convert_wasapi_packet_to_16k_mono(
+            &chatter_raw,
+            chatter_raw.len() / 2,
+            &spec,
+            &mut chatter_mono,
+            &mut chatter_16k,
+            &mut chatter_f32,
+        );
+        let rejected_chatter = recognize_pcm_offline_sapi(&chatter_16k, &terms).unwrap();
+        assert!(
+            rejected_chatter.is_none(),
+            "Unrelated background speech should NOT trigger command: {:?}",
+            rejected_chatter
+        );
+
+        // Simulate unrelated quiet tone — must NOT trigger false commands!
+        let quiet_chatter = vec![400i16; 16_000];
+        let rejected = recognize_pcm_offline_sapi(&quiet_chatter, &terms).unwrap();
+        assert!(rejected.is_none(), "Unexpected false trigger on quiet noise: {:?}", rejected);
+    }
+
+    #[test]
+    fn test_near_field_vad_rejects_50cm_chatter_and_accepts_close_speech() {
+        let mut vad = NearFieldVad::new();
+        let speech_zcr = 0.06f32;
+        // 1) Replay exact far-field 50cm ambient chatter RMS from live log (0.0151 - 0.0231): must NEVER trigger start!
+        for pkt_rms in [0.011, 0.0158, 0.0160, 0.0185, 0.0220, 0.0231, 0.0140] {
+            let (start, _) = vad.step_packet(false, pkt_rms, speech_zcr, false);
+            assert!(!start, "Far-field 50cm packet rms={:.4} should NOT start VAD", pkt_rms);
+        }
+
+        // 2) Single transient click > 0.030 must NOT start VAD (requires >= 2 consecutive packets)
+        let (s1, _) = vad.step_packet(false, 0.036, speech_zcr, false);
+        assert!(!s1);
+        // Reset by quiet packet
+        let _ = vad.step_packet(false, 0.010, speech_zcr, false);
+
+        // 3) Genuine near-field laptop speech (~0.035..0.060 RMS across consecutive frames) starts cleanly!
+        let (s_first, _) = vad.step_packet(false, 0.034, speech_zcr, false);
+        assert!(!s_first);
+        let (s_second, _) = vad.step_packet(false, 0.048, speech_zcr, false);
+        assert!(s_second, "Near-field speech >= 2 frames should start VAD");
+
+        // Maintain hold across frames and verify accept gate
+        for _ in 0..8 {
+            let (_, hold) = vad.step_packet(true, 0.040, speech_zcr, false);
+            assert!(hold);
+        }
+        let quiet_50cm_pcm = vec![420i16; 16_000]; // post_rms ~ 0.0128 -> rejected!
+        assert!(vad.accept_utterance(&quiet_50cm_pcm, 0.0128).is_err());
+        let close_pcm = vec![2400i16; 16_000]; // post_rms ~ 0.073 -> accepted!
+        assert!(vad.accept_utterance(&close_pcm, 0.035).is_ok());
+    }
+
+    #[test]
+    fn test_48khz_antialias_stream_resampler_preserves_speech_and_rejects_high_freq_alias() {
+        let mut r_voice = StreamResampler16k::new(48_000);
+        let mut r_alias = StreamResampler16k::new(48_000);
+        let mut voice_out = Vec::new();
+        let mut alias_out = Vec::new();
+        let mut pkt = Vec::with_capacity(480);
+
+        // Feed multiple 10ms 48kHz packets across boundaries: 1 kHz voice carrier vs 16 kHz alias carrier
+        let mut voice_all = Vec::new();
+        let mut alias_all = Vec::new();
+        for blk in 0..12usize {
+            pkt.clear();
+            for j in 0..480usize {
+                let n = blk * 480 + j;
+                pkt.push(0.5 * (2.0 * PI * 1000.0 * n as f32 / 48_000.0).sin());
+            }
+            r_voice.process_packet(&pkt, &mut voice_out);
+            voice_all.extend_from_slice(&voice_out);
+
+            pkt.clear();
+            for j in 0..480usize {
+                let n = blk * 480 + j;
+                pkt.push(0.5 * (2.0 * PI * 16_000.0 * n as f32 / 48_000.0).sin());
+            }
+            r_alias.process_packet(&pkt, &mut alias_out);
+            alias_all.extend_from_slice(&alias_out);
+        }
+        let voice_rms = compute_rms_i16(&voice_all[160..]);
+        let alias_rms = compute_rms_i16(&alias_all[160..]);
+        assert!(voice_rms > 0.25, "1kHz voice carrier lost amplitude: {}", voice_rms);
+        assert!(
+            alias_rms < voice_rms * 0.25,
+            "Anti-alias filter failed to attenuate 16kHz foldover: alias={}, voice={}",
+            alias_rms,
+            voice_rms
+        );
     }
 }
