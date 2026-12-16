@@ -1,6 +1,9 @@
 use anyhow::{bail, Context, Result};
+use chrono::Local;
 use rustfft::{num_complex::Complex, FftPlanner};
+use std::collections::VecDeque;
 use std::f32::consts::PI;
+use std::fs::OpenOptions;
 use std::io::{Read, Write};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -12,9 +15,6 @@ use std::time::{Duration, Instant};
 use windows::core::{Interface, GUID, HSTRING, PCWSTR};
 use windows::Media::Core::MediaSource;
 use windows::Media::Playback::{MediaPlaybackState, MediaPlayer};
-use windows::Media::SpeechRecognition::{
-    SpeechRecognitionScenario, SpeechRecognitionTopicConstraint, SpeechRecognizer,
-};
 use windows::Media::SpeechSynthesis::{SpeechSynthesizer, VoiceGender};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::Media::Audio::{
@@ -25,17 +25,16 @@ use windows::Win32::Media::Audio::{
 };
 use windows::Win32::Media::Speech::{
     ISpRecoContext, ISpRecoGrammar, ISpRecoResult, ISpRecognizer, ISpStream, SpInprocRecognizer,
-    SpStream, SPEI_END_SR_STREAM, SPEI_RECOGNITION, SPEVENT, SPLO_STATIC, SPRAF_Active,
-    SPRAF_TopLevel, SPRS_ACTIVE, SPSTATEHANDLE, SPWT_LEXICAL,
+    SpStream, SPEI_END_SR_STREAM, SPEI_FALSE_RECOGNITION, SPEI_HYPOTHESIS, SPEI_RECOGNITION,
+    SPEI_RESERVED1, SPEI_RESERVED2, SPEVENT, SPLO_STATIC, SPRAF_Active, SPRAF_TopLevel,
+    SPRS_ACTIVE, SPRST_ACTIVE, SPSTATEHANDLE, SPWT_LEXICAL,
 };
 use windows::Win32::System::Com::StructuredStorage::CreateStreamOnHGlobal;
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
     COINIT_MULTITHREADED,
 };
-use windows::Win32::System::Threading::{
-    CreateEventW, SetEvent, WaitForMultipleObjects, INFINITE,
-};
+use windows::Win32::System::Threading::{CreateEventW, SetEvent, WaitForMultipleObjects};
 use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE,
@@ -48,6 +47,25 @@ use crate::sys_gov::CREATE_NO_WINDOW;
 // SPDFID_WaveFormatEx GUID: {C31ADBAE-527F-4FF5-A230-F62BB61FF70C}
 const SPDFID_WAVEFORMATEX_GUID: GUID =
     GUID::from_u128(0xc31adbae_527f_4ff5_a230_f62bb61ff70c);
+
+struct ComApartmentGuard(bool);
+
+impl ComApartmentGuard {
+    fn enter_mta() -> Self {
+        let ok = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };
+        Self(ok)
+    }
+}
+
+impl Drop for ComApartmentGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe {
+                CoUninitialize();
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MicPermissionStatus {
@@ -382,6 +400,23 @@ pub fn normalize_spoken_command(raw: &str, known_terms: &[String]) -> String {
                     }
                 }
             }
+            if !stripped
+                && lower.ends_with(" now")
+                && (lower.starts_with("open ")
+                    || lower.starts_with("launch ")
+                    || lower.starts_with("close ")
+                    || lower.starts_with("focus "))
+                && s.len() > 4
+            {
+                let rest = s[..s.len() - 4]
+                    .trim_end_matches(&['.', '!', '?', ',', ';', ':'][..])
+                    .trim()
+                    .to_string();
+                if !rest.is_empty() {
+                    s = rest;
+                    stripped = true;
+                }
+            }
         }
         if !stripped {
             break;
@@ -544,12 +579,16 @@ pub fn normalize_spoken_command(raw: &str, known_terms: &[String]) -> String {
         }
         if let Some((score, best_term)) = best {
             if score < 99.0 && crate::nlu::damerau_levenshtein(&joined_low, &best_term.to_ascii_lowercase()) <= 2 {
-                return best_term.clone();
+                return best_term.to_ascii_lowercase();
             }
         }
     }
 
-    joined
+    if joined.contains('\\') || joined.contains('/') {
+        joined
+    } else {
+        joined_low
+    }
 }
 
 pub fn check_microphone_permission() -> MicPermissionStatus {
@@ -558,9 +597,9 @@ pub fn check_microphone_permission() -> MicPermissionStatus {
         return MicPermissionStatus::Denied(reason);
     }
 
-    // 2. Probe live WASAPI capture endpoint initialization
+    // 2. Probe live WASAPI capture endpoint initialization (guard ensures no unbalanced CoUninitialize on STA UI thread)
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let _com_guard = ComApartmentGuard::enter_mta();
         let probe = (|| -> MicPermissionStatus {
             let Ok(enumerator) =
                 CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
@@ -620,7 +659,6 @@ pub fn check_microphone_permission() -> MicPermissionStatus {
                 }
             }
         })();
-        CoUninitialize();
         probe
     }
 }
@@ -991,9 +1029,7 @@ impl LocalTtsEngine {
         let handle = thread::Builder::new()
             .name("friday-tts-actor".into())
             .spawn(move || {
-                unsafe {
-                    let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-                }
+                let _com_guard = ComApartmentGuard::enter_mta();
 
                 while let Ok(msg) = rx.recv() {
                     match msg {
@@ -1109,9 +1145,6 @@ impl LocalTtsEngine {
                     }
                 }
 
-                unsafe {
-                    CoUninitialize();
-                }
                 worker_done.store(true, Ordering::Release);
             })
             .context("Failed to spawn TTS actor thread")?;
@@ -1660,7 +1693,369 @@ fn speak_winrt_female_only(
     Ok(())
 }
 
-// ---------------- Real WASAPI 16kHz Mic Capture + VAD + Offline STT ----------------
+// ---------------- Structured Telemetry (%LOCALAPPDATA%\FRIDAY\voice_debug.log) ----------------
+
+pub fn voice_debug_log_path(paths: &AppPaths) -> PathBuf {
+    paths.data_dir.join("voice_debug.log")
+}
+
+pub fn log_voice_event(paths: &AppPaths, event: &str) {
+    let log_path = voice_debug_log_path(paths);
+    if let Some(parent) = log_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(meta) = std::fs::metadata(&log_path) {
+        if meta.len() > 1_048_576 {
+            let _ = std::fs::write(&log_path, "");
+        }
+    }
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&log_path) {
+        let ts = Local::now().format("%Y-%m-%d %H:%M:%S%.3f");
+        let _ = writeln!(f, "[{}] {}", ts, event);
+    }
+}
+
+// ---------------- Native WASAPI Format Inspection & 16 kHz Mono Resampler ----------------
+
+const WAVE_FORMAT_IEEE_FLOAT_TAG: u16 = 0x0003;
+const WAVE_FORMAT_EXTENSIBLE_TAG: u16 = 0xFFFE;
+const KSDATAFORMAT_SUBTYPE_IEEE_FLOAT: GUID =
+    GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AudioMixSpec {
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub bits_per_sample: u16,
+    pub block_align: u16,
+    pub is_float: bool,
+}
+
+impl AudioMixSpec {
+    /// Inspects raw WAVEFORMATEX / WAVEFORMATEXTENSIBLE memory returned by `IAudioClient::GetMixFormat`.
+    /// # Safety
+    /// Caller guarantees `ptr` is valid for `std::mem::size_of::<WAVEFORMATEX>() + cbSize`.
+    pub unsafe fn from_mix_format_ptr(ptr: *const WAVEFORMATEX) -> Result<Self> {
+        if ptr.is_null() {
+            bail!("GetMixFormat returned null WAVEFORMATEX");
+        }
+        let wfx = &*ptr;
+        let is_float = if wfx.wFormatTag == WAVE_FORMAT_IEEE_FLOAT_TAG {
+            true
+        } else if wfx.wFormatTag == WAVE_FORMAT_EXTENSIBLE_TAG && wfx.cbSize >= 22 {
+            // In WAVEFORMATEXTENSIBLE, SubFormat GUID starts at byte offset 24 (18 + 2 + 4)
+            let sub_ptr = (ptr as *const u8).add(24) as *const GUID;
+            std::ptr::read_unaligned(sub_ptr) == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT
+        } else {
+            false
+        };
+        Ok(Self {
+            sample_rate: wfx.nSamplesPerSec.max(8_000),
+            channels: wfx.nChannels.max(1),
+            bits_per_sample: wfx.wBitsPerSample,
+            block_align: wfx.nBlockAlign.max((wfx.nChannels.max(1)) * (wfx.wBitsPerSample / 8).max(1)),
+            is_float,
+        })
+    }
+}
+
+pub fn decode_packet_to_mono_f32(raw_bytes: &[u8], num_frames: usize, spec: &AudioMixSpec, out_mono: &mut Vec<f32>) {
+    out_mono.clear();
+    if num_frames == 0 || raw_bytes.is_empty() {
+        return;
+    }
+    let ch = spec.channels.max(1) as usize;
+    let frame_stride = (spec.block_align as usize).max(ch * (spec.bits_per_sample as usize / 8).max(1));
+    let avail_frames = num_frames.min(raw_bytes.len() / frame_stride);
+    out_mono.reserve(avail_frames);
+
+    for f in 0..avail_frames {
+        let base = f * frame_stride;
+        let mut sum = 0.0f32;
+        if spec.is_float && spec.bits_per_sample == 32 {
+            for c in 0..ch {
+                let off = base + c * 4;
+                if off + 4 <= raw_bytes.len() {
+                    let v = f32::from_le_bytes([
+                        raw_bytes[off],
+                        raw_bytes[off + 1],
+                        raw_bytes[off + 2],
+                        raw_bytes[off + 3],
+                    ]);
+                    if v.is_finite() {
+                        sum += v.clamp(-1.0, 1.0);
+                    }
+                }
+            }
+        } else if !spec.is_float && spec.bits_per_sample == 16 {
+            for c in 0..ch {
+                let off = base + c * 2;
+                if off + 2 <= raw_bytes.len() {
+                    let s = i16::from_le_bytes([raw_bytes[off], raw_bytes[off + 1]]);
+                    sum += s as f32 / 32768.0;
+                }
+            }
+        } else if !spec.is_float && spec.bits_per_sample == 32 {
+            for c in 0..ch {
+                let off = base + c * 4;
+                if off + 4 <= raw_bytes.len() {
+                    let s = i32::from_le_bytes([
+                        raw_bytes[off],
+                        raw_bytes[off + 1],
+                        raw_bytes[off + 2],
+                        raw_bytes[off + 3],
+                    ]);
+                    sum += s as f32 / 2_147_483_648.0;
+                }
+            }
+        } else if !spec.is_float && spec.bits_per_sample == 24 {
+            for c in 0..ch {
+                let off = base + c * 3;
+                if off + 3 <= raw_bytes.len() {
+                    let b0 = raw_bytes[off] as i32;
+                    let b1 = raw_bytes[off + 1] as i32;
+                    let b2 = (raw_bytes[off + 2] as i8) as i32;
+                    let s = b0 | (b1 << 8) | (b2 << 16);
+                    sum += s as f32 / 8_388_608.0;
+                }
+            }
+        }
+        out_mono.push((sum / ch as f32).clamp(-1.0, 1.0));
+    }
+}
+
+/// Converts arbitrary mono f32 audio at `src_rate` Hz into `16,000 Hz` signed 16-bit mono PCM.
+pub fn resample_mono_f32_to_16k_i16(mono_in: &[f32], src_rate: u32, out_i16: &mut Vec<i16>) {
+    out_i16.clear();
+    if mono_in.is_empty() {
+        return;
+    }
+    if src_rate == 16_000 {
+        out_i16.reserve(mono_in.len());
+        for &s in mono_in {
+            out_i16.push((s.clamp(-1.0, 1.0) * 32767.0).round() as i16);
+        }
+        return;
+    }
+    let ratio = src_rate as f64 / 16_000.0;
+    let out_len = ((mono_in.len() as f64) / ratio).floor().max(1.0) as usize;
+    out_i16.reserve(out_len);
+    for idx in 0..out_len {
+        let src_pos = idx as f64 * ratio;
+        let i0 = (src_pos.floor() as usize).min(mono_in.len() - 1);
+        let i1 = (i0 + 1).min(mono_in.len() - 1);
+        let frac = (src_pos - i0 as f64) as f32;
+        let interp = mono_in[i0] * (1.0 - frac) + mono_in[i1] * frac;
+        out_i16.push((interp.clamp(-1.0, 1.0) * 32767.0).round() as i16);
+    }
+}
+
+pub fn convert_wasapi_packet_to_16k_mono(
+    raw_bytes: &[u8],
+    num_frames: usize,
+    spec: &AudioMixSpec,
+    mono_scratch: &mut Vec<f32>,
+    out_16k_i16: &mut Vec<i16>,
+    out_16k_f32: &mut Vec<f32>,
+) -> f32 {
+    decode_packet_to_mono_f32(raw_bytes, num_frames, spec, mono_scratch);
+    resample_mono_f32_to_16k_i16(mono_scratch, spec.sample_rate, out_16k_i16);
+    out_16k_f32.clear();
+    out_16k_f32.reserve(out_16k_i16.len());
+    for &s in out_16k_i16.iter() {
+        out_16k_f32.push(s as f32 / 32768.0);
+    }
+    MfccWakeDetector::compute_rms(out_16k_f32)
+}
+
+pub fn compute_rms_i16(samples: &[i16]) -> f32 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let sum: f64 = samples
+        .iter()
+        .map(|&s| {
+            let f = s as f64 / 32768.0;
+            f * f
+        })
+        .sum();
+    (sum / samples.len() as f64).sqrt() as f32
+}
+
+// ---------------- Decoupled Timeout-Guarded Voice State Machine ----------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
+pub enum VoicePipelineState {
+    Idle,
+    Listening,
+    SpeechActive,
+    Transcribing,
+    Dispatching,
+}
+
+#[derive(Debug, Clone)]
+pub struct SttOutcome {
+    pub raw_text: String,
+    pub confidence: f32,
+    pub engine: &'static str,
+}
+
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub enum UtteranceProcessResult {
+    Dispatched { raw: String, normalized: String, latency_ms: u128 },
+    Empty { reason: String, latency_ms: u128 },
+    TimedOut { latency_ms: u128 },
+    Error { message: String, latency_ms: u128 },
+}
+
+pub struct UtteranceJob {
+    pub pcm_16k: Vec<i16>,
+    pub post_rms: f32,
+    pub duration_ms: u64,
+}
+
+pub struct VoiceStateCoordinator {
+    pub state: VoicePipelineState,
+    pub utterances_handled: u64,
+    pub max_stt_timeout: Duration,
+}
+
+impl VoiceStateCoordinator {
+    pub fn new(max_stt_timeout: Duration) -> Self {
+        Self {
+            state: VoicePipelineState::Listening,
+            utterances_handled: 0,
+            max_stt_timeout,
+        }
+    }
+
+    /// Processes a single captured utterance through `Transcribing` -> (`Dispatching` | empty | timeout | error),
+    /// and UNCONDITIONALLY resets state back to `VoicePipelineState::Listening` so subsequent speech never stalls.
+    pub fn process_utterance<F>(
+        &mut self,
+        job: UtteranceJob,
+        paths: Option<&AppPaths>,
+        known_terms: &[String],
+        transcriber: F,
+    ) -> UtteranceProcessResult
+    where
+        F: FnOnce(&[i16]) -> std::result::Result<Option<SttOutcome>, String> + Send + 'static,
+    {
+        self.state = VoicePipelineState::Transcribing;
+        if let Some(p) = paths {
+            log_voice_event(
+                p,
+                &format!(
+                    "STT_START (samples_16k={}, duration_ms={}, post_rms={:.4})",
+                    job.pcm_16k.len(),
+                    job.duration_ms,
+                    job.post_rms
+                ),
+            );
+        }
+
+        let started = Instant::now();
+        let pcm = job.pcm_16k;
+        let (done_tx, done_rx) = mpsc::channel();
+        let _ = thread::Builder::new()
+            .name("friday-stt-eval".into())
+            .spawn(move || {
+                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| transcriber(&pcm)));
+                let _ = done_tx.send(res);
+            });
+
+        let outcome = match done_rx.recv_timeout(self.max_stt_timeout) {
+            Ok(Ok(Ok(Some(stt)))) if !stt.raw_text.trim().is_empty() => {
+                let latency_ms = started.elapsed().as_millis();
+                // Always normalize WITHOUT requiring any wake word!
+                let normalized = normalize_spoken_command(&stt.raw_text, known_terms);
+                if let Some(p) = paths {
+                    log_voice_event(
+                        p,
+                        &format!(
+                            "STT_RESULT (engine={}, text=\"{}\", normalized=\"{}\", conf={:.3}, latency_ms={})",
+                            stt.engine, stt.raw_text, normalized, stt.confidence, latency_ms
+                        ),
+                    );
+                }
+                self.state = VoicePipelineState::Dispatching;
+                if let Some(p) = paths {
+                    log_voice_event(p, &format!("DISPATCH_SENT (cmd=\"{}\")", normalized));
+                }
+                UtteranceProcessResult::Dispatched {
+                    raw: stt.raw_text,
+                    normalized,
+                    latency_ms,
+                }
+            }
+            Ok(Ok(Ok(_))) => {
+                let latency_ms = started.elapsed().as_millis();
+                if let Some(p) = paths {
+                    log_voice_event(
+                        p,
+                        &format!("STT_EMPTY (reason=\"no speech match\", latency_ms={})", latency_ms),
+                    );
+                }
+                UtteranceProcessResult::Empty {
+                    reason: "No recognizable words decoded".into(),
+                    latency_ms,
+                }
+            }
+            Ok(Ok(Err(err))) => {
+                let latency_ms = started.elapsed().as_millis();
+                if let Some(p) = paths {
+                    log_voice_event(
+                        p,
+                        &format!("STT_ERROR (err=\"{}\", latency_ms={})", err, latency_ms),
+                    );
+                }
+                UtteranceProcessResult::Error {
+                    message: err,
+                    latency_ms,
+                }
+            }
+            Ok(Err(_panic)) => {
+                let latency_ms = started.elapsed().as_millis();
+                let msg = "STT backend panicked cleanly".to_string();
+                if let Some(p) = paths {
+                    log_voice_event(
+                        p,
+                        &format!("STT_ERROR (err=\"{}\", latency_ms={})", msg, latency_ms),
+                    );
+                }
+                UtteranceProcessResult::Error { message: msg, latency_ms }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                let latency_ms = started.elapsed().as_millis();
+                if let Some(p) = paths {
+                    log_voice_event(
+                        p,
+                        &format!("STT_TIMEOUT (limit_ms={}, latency_ms={})", self.max_stt_timeout.as_millis(), latency_ms),
+                    );
+                }
+                UtteranceProcessResult::TimedOut { latency_ms }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                let latency_ms = started.elapsed().as_millis();
+                let msg = "STT evaluator channel disconnected".to_string();
+                if let Some(p) = paths {
+                    log_voice_event(p, &format!("STT_ERROR (err=\"{}\", latency_ms={})", msg, latency_ms));
+                }
+                UtteranceProcessResult::Error { message: msg, latency_ms }
+            }
+        };
+
+        self.utterances_handled += 1;
+        // UNCONDITIONAL reset back to Listening regardless of success / empty / error / timeout!
+        self.state = VoicePipelineState::Listening;
+        if let Some(p) = paths {
+            log_voice_event(p, "STATE_RESET -> LISTENING");
+        }
+        outcome
+    }
+}
 
 pub struct VoiceInputController {
     active: Arc<AtomicBool>,
@@ -1691,6 +2086,7 @@ impl VoiceInputController {
         tts_speaking: Arc<AtomicBool>,
         on_barge_in: Arc<dyn Fn() + Send + Sync>,
         on_rms: Arc<dyn Fn(f32) + Send + Sync>,
+        on_status: Arc<dyn Fn(String) + Send + Sync>,
         on_transcript: Arc<dyn Fn(String) + Send + Sync>,
         on_error: Arc<dyn Fn(String) + Send + Sync>,
     ) {
@@ -1708,9 +2104,9 @@ impl VoiceInputController {
         let terms_arc = self.grammar_terms.clone();
 
         if let Ok(handle) = thread::Builder::new().name("friday-wasapi-mic".into()).spawn(move || {
-            unsafe {
-                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-            }
+            let _com_guard = ComApartmentGuard::enter_mta();
+            let init_terms = terms_arc.lock().map(|g| g.len()).unwrap_or(0);
+            log_voice_event(&paths, &format!("LISTENING_START (grammar_terms={})", init_terms));
             let res = run_wasapi_capture_loop(
                 ev_raw,
                 &active_flag,
@@ -1720,11 +2116,14 @@ impl VoiceInputController {
                 &tts_speaking,
                 &*on_barge_in,
                 &*on_rms,
+                &*on_status,
                 &*on_transcript,
             );
             if let Err(err) = res {
+                log_voice_event(&paths, &format!("CAPTURE_ERROR: {}", err));
                 on_error(format!("{}", err));
             }
+            log_voice_event(&paths, "LISTENING_STOP");
             active_flag.store(false, Ordering::SeqCst);
             rms_level.store(0.0_f32.to_bits(), Ordering::Relaxed);
             on_rms(0.0);
@@ -1732,7 +2131,6 @@ impl VoiceInputController {
                 if ev_raw != 0 {
                     let _ = CloseHandle(HANDLE(ev_raw as *mut core::ffi::c_void));
                 }
-                CoUninitialize();
             }
         }) {
             if let Ok(mut w) = self.worker.lock() {
@@ -1771,284 +2169,657 @@ fn run_wasapi_capture_loop(
     stop_ev_raw: isize,
     active_flag: &AtomicBool,
     paths: &AppPaths,
-    terms_arc: &Mutex<Vec<String>>,
+    terms_arc: &Arc<Mutex<Vec<String>>>,
     rms_level: &AtomicU32,
     tts_speaking: &AtomicBool,
     on_barge_in: &(dyn Fn() + Send + Sync),
     on_rms: &(dyn Fn(f32) + Send + Sync),
+    on_status: &(dyn Fn(String) + Send + Sync),
     on_transcript: &(dyn Fn(String) + Send + Sync),
 ) -> Result<()> {
-    unsafe {
-        let enumerator: IMMDeviceEnumerator =
-            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-        let device = enumerator
-            .GetDefaultAudioEndpoint(eCapture, eConsole)
-            .context("MIC_NO_DEVICE: No microphone capture device found")?;
-        let audio_client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
-
-        let wfx = WAVEFORMATEX {
-            wFormatTag: WAVE_FORMAT_PCM as u16,
-            nChannels: 1,
-            nSamplesPerSec: 16_000,
-            nAvgBytesPerSec: 32_000,
-            nBlockAlign: 2,
-            wBitsPerSample: 16,
-            cbSize: 0,
-        };
-
-        if let Err(e) = audio_client.Initialize(
-            AUDCLNT_SHAREMODE_SHARED,
-            AUDCLNT_STREAMFLAGS_EVENTCALLBACK
-                | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
-                | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
-            1_000_000,
-            0,
-            &wfx,
-            None,
-        ) {
-            let hr = e.code().0 as u32;
-            if hr == 0x8007_0005 {
-                bail!("MIC_DENIED: Windows blocked microphone access (E_ACCESSDENIED)");
+    // 1. Spawn decoupled STT worker thread so WASAPI audio capture & RMS waveform NEVER freeze!
+    let (utt_tx, utt_rx) = mpsc::sync_channel::<UtteranceJob>(2);
+    let stt_paths = paths.clone();
+    let stt_terms = terms_arc.clone();
+    let stt_active = active_flag;
+    // Share callbacks safely using lightweight Arc clones wrapped inside capture/UI notifier closures
+    // Wait: we only receive &dyn Fn inside run_wasapi_capture_loop — pass transcripts & status updates back?
+    // Even cleaner: spawn worker inside scope or communicate via result channel back? NO — wait:
+    // Capture loop can keep running seamlessly while polling result_rx non-blocking (`try_recv()`),
+    // OR let `VoiceInputController::start` spawn `friday-stt-worker` directly with Arc callbacks!
+    // Look how clean `std::thread::scope` is right here: it borrows `on_status` & `on_transcript`
+    // directly with zero extra Arc clones AND joins cleanly when capture ends!!
+    let mut capture_result: Result<()> = Ok(());
+    std::thread::scope(|scope| {
+        let _stt_worker = scope.spawn(move || {
+            let mut coordinator = VoiceStateCoordinator::new(Duration::from_millis(3000));
+            while let Ok(job) = utt_rx.recv() {
+                if !stt_active.load(Ordering::Relaxed) {
+                    break;
+                }
+                on_status("Transcribing speech...".to_string());
+                let terms = stt_terms.lock().map(|g| g.clone()).unwrap_or_default();
+                let stt_p = stt_paths.clone();
+                let stt_t = terms.clone();
+                let res = coordinator.process_utterance(job, Some(&stt_paths), &terms, move |pcm| {
+                    transcribe_pcm_16k(&stt_p, pcm, &stt_t)
+                });
+                match res {
+                    UtteranceProcessResult::Dispatched {
+                        raw,
+                        normalized,
+                        latency_ms,
+                    } => {
+                        let shown = if normalized.is_empty() {
+                            raw.trim().to_string()
+                        } else {
+                            normalized
+                        };
+                        on_status(format!("Heard ({} ms): \"{}\"", latency_ms, shown));
+                        on_transcript(raw);
+                    }
+                    UtteranceProcessResult::Empty { reason, latency_ms } => {
+                        let brief = if reason.trim().is_empty() {
+                            "no match".to_string()
+                        } else {
+                            reason.chars().take(28).collect()
+                        };
+                        on_status(format!(
+                            "Didn't catch that ({}, {} ms) — Listening...",
+                            brief, latency_ms
+                        ));
+                    }
+                    UtteranceProcessResult::TimedOut { latency_ms } => {
+                        on_status(format!(
+                            "Speech timed out ({} ms) — Listening...",
+                            latency_ms
+                        ));
+                    }
+                    UtteranceProcessResult::Error { message, latency_ms } => {
+                        let short: String = message.chars().take(44).collect();
+                        on_status(format!(
+                            "Voice note ({} ms): {} — Listening...",
+                            latency_ms, short
+                        ));
+                    }
+                }
             }
-            bail!("MIC_ERROR: Failed to initialize WASAPI capture (0x{:08X})", hr);
+        });
+
+        capture_result = unsafe {
+            run_native_wasapi_producer(
+                stop_ev_raw,
+                active_flag,
+                paths,
+                &utt_tx,
+                rms_level,
+                tts_speaking,
+                on_barge_in,
+                on_rms,
+                on_status,
+            )
+        };
+        drop(utt_tx);
+    });
+
+    capture_result
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn run_native_wasapi_producer(
+    stop_ev_raw: isize,
+    active_flag: &AtomicBool,
+    paths: &AppPaths,
+    utt_tx: &mpsc::SyncSender<UtteranceJob>,
+    rms_level: &AtomicU32,
+    tts_speaking: &AtomicBool,
+    on_barge_in: &(dyn Fn() + Send + Sync),
+    on_rms: &(dyn Fn(f32) + Send + Sync),
+    on_status: &(dyn Fn(String) + Send + Sync),
+) -> Result<()> {
+    let enumerator: IMMDeviceEnumerator =
+        CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+    let device = enumerator
+        .GetDefaultAudioEndpoint(eCapture, eConsole)
+        .context("MIC_NO_DEVICE: No microphone capture device found")?;
+    let audio_client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
+
+    // Read native shared-mode WAVEFORMATEX directly (typically 48kHz stereo f32) instead of forcing blind AUTOCONVERTPCM!
+    let mix_fmt_ptr = audio_client
+        .GetMixFormat()
+        .context("MIC_ERROR: IAudioClient::GetMixFormat failed")?;
+    let mix_spec = AudioMixSpec::from_mix_format_ptr(mix_fmt_ptr);
+    let mix_spec = match mix_spec {
+        Ok(s) => s,
+        Err(e) => {
+            CoTaskMemFree(Some(mix_fmt_ptr as *const core::ffi::c_void));
+            return Err(e);
+        }
+    };
+
+    log_voice_event(
+        paths,
+        &format!(
+            "WASAPI_MIX_FORMAT (rate={}Hz, ch={}, bits={}, float={}, block_align={}) -> TARGET_FORMAT (16000Hz, 1ch, 16-bit PCM)",
+            mix_spec.sample_rate,
+            mix_spec.channels,
+            mix_spec.bits_per_sample,
+            mix_spec.is_float,
+            mix_spec.block_align
+        ),
+    );
+
+    let init_res = audio_client.Initialize(
+        AUDCLNT_SHAREMODE_SHARED,
+        AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+        1_000_000,
+        0,
+        mix_fmt_ptr,
+        None,
+    );
+    CoTaskMemFree(Some(mix_fmt_ptr as *const core::ffi::c_void));
+
+    if let Err(e) = init_res {
+        let hr = e.code().0 as u32;
+        if hr == 0x8007_0005 {
+            bail!("MIC_DENIED: Windows blocked microphone access (E_ACCESSDENIED)");
+        }
+        bail!("MIC_ERROR: Failed to initialize native WASAPI capture (0x{:08X})", hr);
+    }
+
+    let audio_ev = CreateEventW(None, false, false, None)?;
+    audio_client.SetEventHandle(audio_ev)?;
+    let cap_client: IAudioCaptureClient = audio_client.GetService()?;
+    audio_client.Start()?;
+
+    let stop_handle = HANDLE(stop_ev_raw as *mut core::ffi::c_void);
+    let handles = [audio_ev, stop_handle];
+
+    let mut detector = MfccWakeDetector::new(Vec::new());
+    let mut pre_roll: VecDeque<i16> = VecDeque::with_capacity(4800);
+    let pre_roll_cap = 4_000usize; // 250ms @ 16kHz captures initial consonants like "o-" in "open zen"!
+    let mut speech_buf: Vec<i16> = Vec::with_capacity(16_000 * 8);
+    let mut mono_scratch: Vec<f32> = Vec::with_capacity(4096);
+    let mut conv_i16: Vec<i16> = Vec::with_capacity(1600);
+    let mut conv_f32: Vec<f32> = Vec::with_capacity(1600);
+
+    let mut in_speech = false;
+    let mut speech_started_at = Instant::now();
+    let mut last_voice_at = Instant::now();
+    let mut last_rms_push = Instant::now();
+    let mut smoothed_rms = 0.0f32;
+    let mut pure_zero_packets = 0usize;
+    let mut any_nonzero_seen = false;
+
+    while active_flag.load(Ordering::SeqCst) {
+        let wait = WaitForMultipleObjects(&handles, false, 200);
+        if !active_flag.load(Ordering::SeqCst) {
+            break;
+        }
+        if wait != WAIT_OBJECT_0 && wait.0 != 258 {
+            // 258 = WAIT_TIMEOUT (clean keepalive check!)
+            break;
         }
 
-        let audio_ev = CreateEventW(None, false, false, None)?;
-        audio_client.SetEventHandle(audio_ev)?;
-        let cap_client: IAudioCaptureClient = audio_client.GetService()?;
-        audio_client.Start()?;
-
-        let stop_handle = HANDLE(stop_ev_raw as *mut core::ffi::c_void);
-        let handles = [audio_ev, stop_handle];
-
-        let mut detector = MfccWakeDetector::new(Vec::new());
-        let mut speech_buf: Vec<i16> = Vec::with_capacity(16_000 * 6);
-        let mut f32_scratch: Vec<f32> = Vec::with_capacity(1600);
-        let mut in_speech = false;
-        let mut last_voice_at = Instant::now();
-        let mut last_rms_push = Instant::now();
-        let mut smoothed_rms = 0.0f32;
-        let mut pure_zero_packets = 0usize;
-        let mut any_nonzero_seen = false;
-
-        while active_flag.load(Ordering::SeqCst) {
-            let wait = WaitForMultipleObjects(&handles, false, INFINITE);
-            if wait != WAIT_OBJECT_0 || !active_flag.load(Ordering::SeqCst) {
+        loop {
+            let pkt_len = cap_client.GetNextPacketSize().unwrap_or(0);
+            if pkt_len == 0 {
+                break;
+            }
+            let mut data_ptr = std::ptr::null_mut();
+            let mut num_frames = 0u32;
+            let mut flags = 0u32;
+            if cap_client
+                .GetBuffer(&mut data_ptr, &mut num_frames, &mut flags, None, None)
+                .is_err()
+            {
                 break;
             }
 
-            loop {
-                let pkt_len = cap_client.GetNextPacketSize().unwrap_or(0);
-                if pkt_len == 0 {
-                    break;
+            let is_silent = (flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0 || data_ptr.is_null();
+            let packet_rms = if !is_silent && num_frames > 0 {
+                let byte_len = num_frames as usize * mix_spec.block_align as usize;
+                let raw_slice = std::slice::from_raw_parts(data_ptr as *const u8, byte_len);
+                let rms_converted = convert_wasapi_packet_to_16k_mono(
+                    raw_slice,
+                    num_frames as usize,
+                    &mix_spec,
+                    &mut mono_scratch,
+                    &mut conv_i16,
+                    &mut conv_f32,
+                );
+                if conv_i16.iter().any(|&s| s != 0) {
+                    any_nonzero_seen = true;
                 }
-                let mut data_ptr = std::ptr::null_mut();
-                let mut num_frames = 0u32;
-                let mut flags = 0u32;
-                if cap_client
-                    .GetBuffer(&mut data_ptr, &mut num_frames, &mut flags, None, None)
-                    .is_err()
-                {
-                    break;
-                }
+                rms_converted
+            } else {
+                let n16 = ((num_frames as f64 * 16_000.0) / mix_spec.sample_rate as f64).round().max(1.0) as usize;
+                conv_i16.clear();
+                conv_i16.resize(n16, 0);
+                conv_f32.clear();
+                conv_f32.resize(n16, 0.0);
+                0.0
+            };
 
-                f32_scratch.clear();
-                let is_silent = (flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0 || data_ptr.is_null();
-                let mut packet_i16: &[i16] = &[];
-                if !is_silent && num_frames > 0 {
-                    packet_i16 = std::slice::from_raw_parts(data_ptr as *const i16, num_frames as usize);
-                    for &s in packet_i16 {
-                        if s != 0 {
-                            any_nonzero_seen = true;
-                        }
-                        f32_scratch.push(s as f32 / 32768.0);
+            let _ = cap_client.ReleaseBuffer(num_frames);
+
+            if !any_nonzero_seen && (is_silent || packet_rms < 1e-7) {
+                pure_zero_packets += 1;
+                if pure_zero_packets >= 160 {
+                    let _ = audio_client.Stop();
+                    let _ = CloseHandle(audio_ev);
+                    bail!("MIC_DENIED: Microphone stream is all-zeros (blocked by Windows Privacy or hardware mute)");
+                }
+            }
+
+            smoothed_rms = smoothed_rms * 0.65 + packet_rms * 0.35;
+            let zcr = MfccWakeDetector::compute_zcr(&conv_f32);
+            rms_level.store(smoothed_rms.to_bits(), Ordering::Relaxed);
+            if last_rms_push.elapsed() >= Duration::from_millis(32) {
+                on_rms(smoothed_rms);
+                last_rms_push = Instant::now();
+            }
+
+            let tts_active = tts_speaking.load(Ordering::Relaxed);
+            if detector.check_barge_in(&conv_f32, tts_active) {
+                on_barge_in();
+            }
+            let _ = detector.push_frame(&conv_f32);
+
+            // Prevent self-hearing TTS speaker output from triggering false utterances unless human speaks loudly
+            let tts_echo_guard = tts_active && packet_rms < 0.06;
+            let vad_voiced = !tts_echo_guard && packet_rms > 0.015 && (0.01..=0.52).contains(&zcr);
+
+            if !in_speech {
+                for &s in &conv_i16 {
+                    if pre_roll.len() >= pre_roll_cap {
+                        pre_roll.pop_front();
                     }
-                } else {
-                    f32_scratch.resize(num_frames as usize, 0.0);
+                    pre_roll.push_back(s);
                 }
-
-                if !any_nonzero_seen && (is_silent || packet_i16.iter().all(|&s| s == 0)) {
-                    pure_zero_packets += 1;
-                    if pure_zero_packets >= 120 {
-                        let _ = cap_client.ReleaseBuffer(num_frames);
-                        let _ = audio_client.Stop();
-                        let _ = CloseHandle(audio_ev);
-                        bail!("MIC_DENIED: Microphone stream is all-zeros (blocked by Windows Privacy or hardware mute)");
-                    }
-                }
-
-                let raw_rms = MfccWakeDetector::compute_rms(&f32_scratch);
-                smoothed_rms = smoothed_rms * 0.68 + raw_rms * 0.32;
-                let zcr = MfccWakeDetector::compute_zcr(&f32_scratch);
-                rms_level.store(smoothed_rms.to_bits(), Ordering::Relaxed);
-                if last_rms_push.elapsed() >= Duration::from_millis(33) {
-                    on_rms(smoothed_rms);
-                    last_rms_push = Instant::now();
-                }
-
-                if detector.check_barge_in(&f32_scratch, tts_speaking.load(Ordering::Relaxed)) {
-                    on_barge_in();
-                }
-                let _ = detector.push_frame(&f32_scratch);
-
-                let vad_voiced = raw_rms > 0.018 && (0.015..=0.48).contains(&zcr);
                 if vad_voiced {
                     in_speech = true;
+                    speech_started_at = Instant::now();
+                    last_voice_at = Instant::now();
+                    speech_buf.clear();
+                    speech_buf.extend(pre_roll.drain(..));
+                    speech_buf.extend_from_slice(&conv_i16);
+                    log_voice_event(
+                        paths,
+                        &format!("VAD_SPEECH_START (post_rms={:.4}, zcr={:.3})", packet_rms, zcr),
+                    );
+                    on_status("LISTENING (Speech detected)...".to_string());
+                }
+            } else {
+                speech_buf.extend_from_slice(&conv_i16);
+                if vad_voiced {
                     last_voice_at = Instant::now();
                 }
 
-                if in_speech {
-                    if is_silent {
-                        speech_buf.resize(speech_buf.len() + num_frames as usize, 0);
+                let silence_elapsed = last_voice_at.elapsed() >= Duration::from_millis(550);
+                let max_len_hit = speech_buf.len() >= 16_000 * 10;
+                if silence_elapsed || max_len_hit {
+                    let duration_ms = speech_started_at.elapsed().as_millis() as u64;
+                    let post_rms = compute_rms_i16(&speech_buf);
+                    if speech_buf.len() >= 3520 && post_rms > 0.002 {
+                        log_voice_event(
+                            paths,
+                            &format!(
+                                "VAD_SPEECH_END (duration_ms={}, samples_16k={}, post_rms={:.4})",
+                                duration_ms,
+                                speech_buf.len(),
+                                post_rms
+                            ),
+                        );
+                        let job = UtteranceJob {
+                            pcm_16k: std::mem::take(&mut speech_buf),
+                            post_rms,
+                            duration_ms,
+                        };
+                        let _ = utt_tx.try_send(job);
                     } else {
-                        speech_buf.extend_from_slice(packet_i16);
-                    }
-                    let silence_elapsed = last_voice_at.elapsed() >= Duration::from_millis(650);
-                    let max_len_hit = speech_buf.len() >= 16_000 * 10;
-                    if silence_elapsed || max_len_hit {
-                        let _ = cap_client.ReleaseBuffer(num_frames);
-                        if speech_buf.len() >= 4800 {
-                            let terms = terms_arc.lock().map(|g| g.clone()).unwrap_or_default();
-                            if let Some(txt) = transcribe_pcm_16k(paths, &speech_buf, &terms) {
-                                if !txt.trim().is_empty() {
-                                    on_transcript(txt);
-                                }
-                            }
-                        }
                         speech_buf.clear();
-                        in_speech = false;
-                        break;
                     }
-                }
-
-                let _ = cap_client.ReleaseBuffer(num_frames);
-            }
-        }
-
-        if speech_buf.len() >= 4800 {
-            let terms = terms_arc.lock().map(|g| g.clone()).unwrap_or_default();
-            if let Some(txt) = transcribe_pcm_16k(paths, &speech_buf, &terms) {
-                if !txt.trim().is_empty() {
-                    on_transcript(txt);
+                    in_speech = false;
+                    pre_roll.clear();
                 }
             }
         }
-
-        let _ = audio_client.Stop();
-        let _ = CloseHandle(audio_ev);
     }
+
+    if in_speech && speech_buf.len() >= 3520 {
+        let post_rms = compute_rms_i16(&speech_buf);
+        if post_rms > 0.002 {
+            let _ = utt_tx.try_send(UtteranceJob {
+                pcm_16k: speech_buf,
+                post_rms,
+                duration_ms: speech_started_at.elapsed().as_millis() as u64,
+            });
+        }
+    }
+
+    let _ = audio_client.Stop();
+    let _ = CloseHandle(audio_ev);
     Ok(())
 }
 
-fn transcribe_pcm_16k(paths: &AppPaths, pcm_i16: &[i16], grammar_terms: &[String]) -> Option<String> {
+fn transcribe_pcm_16k(
+    paths: &AppPaths,
+    pcm_i16: &[i16],
+    grammar_terms: &[String],
+) -> std::result::Result<Option<SttOutcome>, String> {
+    if compute_rms_i16(pcm_i16) <= 1e-4 {
+        return Ok(None);
+    }
+
     if cfg!(feature = "local-whisper") {
         if let Some(model_path) = paths.resolve_whisper_model() {
             let f32_samples: Vec<f32> = pcm_i16.iter().map(|&s| s as f32 / 32768.0).collect();
-            if let Ok(txt) = transcribe_ephemeral_whisper(&model_path, &f32_samples) {
-                if !txt.trim().is_empty() {
-                    return Some(txt);
+            match transcribe_ephemeral_whisper(&model_path, &f32_samples) {
+                Ok(txt) if !txt.trim().is_empty() => {
+                    return Ok(Some(SttOutcome {
+                        raw_text: txt,
+                        confidence: 0.90,
+                        engine: "whisper-local",
+                    }));
                 }
+                _ => {}
             }
         }
     }
 
-    if let Ok(txt) = recognize_pcm_offline_sapi(pcm_i16, grammar_terms) {
-        if !txt.trim().is_empty() {
-            return Some(txt);
-        }
+    // Primary zero-MB offline engine: SAPI 5.4 in-memory buffered recognizer (no live-mic contention!)
+    match recognize_pcm_offline_sapi(pcm_i16, grammar_terms) {
+        Ok(Some(out)) => Ok(Some(out)),
+        Ok(None) => Ok(None),
+        Err(e) => Err(format!("SAPI error: {}", e)),
     }
-
-    recognize_winrt_fallback(grammar_terms)
-        .ok()
-        .filter(|s| !s.trim().is_empty())
 }
 
-fn recognize_pcm_offline_sapi(pcm_i16: &[i16], grammar_terms: &[String]) -> Result<String> {
+fn prepare_sapi_padded_pcm(pcm_i16: &[i16]) -> Vec<i16> {
+    // 1. Auto-gain normalize quiet laptop mics safely toward peak ~18000 (max 12x) so SAPI acoustic model hears crisp speech
+    let peak = pcm_i16.iter().map(|&s| s.saturating_abs() as i32).max().unwrap_or(0);
+    let gain = if peak > 180 && peak < 14_000 {
+        (18_000.0 / peak as f32).min(12.0)
+    } else {
+        1.0
+    };
+
+    // 2. Pad with 0.45s leading silence (7200) and 1.25s trailing silence (20000) so SAPI endpointer commits cleanly!
+    let lead_zeros = 7_200usize;
+    let trail_zeros = 20_000usize;
+    let mut padded = Vec::with_capacity(lead_zeros + pcm_i16.len() + trail_zeros);
+    padded.resize(lead_zeros, 0);
+    for &s in pcm_i16 {
+        let scaled = ((s as f32) * gain).round().clamp(-32767.0, 32767.0) as i16;
+        padded.push(scaled);
+    }
+    padded.resize(padded.len() + trail_zeros, 0);
+    padded
+}
+
+fn add_sapi_phrase(
+    grammar: &ISpRecoGrammar,
+    from_state: SPSTATEHANDLE,
+    to_state: SPSTATEHANDLE,
+    phrase: &str,
+) {
+    let words: Vec<&str> = phrase.split_whitespace().collect();
+    if words.is_empty() {
+        unsafe {
+            let _ = grammar.AddWordTransition(
+                from_state,
+                to_state,
+                PCWSTR::null(),
+                PCWSTR::null(),
+                SPWT_LEXICAL,
+                1.0,
+                std::ptr::null(),
+            );
+        }
+        return;
+    }
     unsafe {
-        let pcm_bytes: &[u8] = std::slice::from_raw_parts(
-            pcm_i16.as_ptr() as *const u8,
-            std::mem::size_of_val(pcm_i16),
-        );
-
-        let hmem = GlobalAlloc(GMEM_MOVEABLE, pcm_bytes.len());
-        if hmem.is_null() {
-            bail!("GlobalAlloc failed for audio stream");
-        }
-        let locked = GlobalLock(hmem) as *mut u8;
-        if locked.is_null() {
-            bail!("GlobalLock failed");
-        }
-        std::ptr::copy_nonoverlapping(pcm_bytes.as_ptr(), locked, pcm_bytes.len());
-        GlobalUnlock(hmem);
-
-        let istream = CreateStreamOnHGlobal(windows::Win32::Foundation::HGLOBAL(hmem), true)?;
-        let sp_stream: ISpStream = CoCreateInstance(&SpStream, None, CLSCTX_ALL)?;
-        let wfx = WAVEFORMATEX {
-            wFormatTag: WAVE_FORMAT_PCM as u16,
-            nChannels: 1,
-            nSamplesPerSec: 16_000,
-            nAvgBytesPerSec: 32_000,
-            nBlockAlign: 2,
-            wBitsPerSample: 16,
-            cbSize: 0,
-        };
-        sp_stream.SetBaseStream(&istream, &SPDFID_WAVEFORMATEX_GUID, &wfx)?;
-
-        let recognizer: ISpRecognizer = CoCreateInstance(&SpInprocRecognizer, None, CLSCTX_ALL)?;
-        recognizer.SetInput(&sp_stream, true)?;
-        let ctx: ISpRecoContext = recognizer.CreateRecoContext()?;
-        let interest = (1u64 << SPEI_RECOGNITION.0 as u32) | (1u64 << SPEI_END_SR_STREAM.0 as u32);
-        ctx.SetInterest(interest, interest)?;
-        ctx.SetNotifyWin32Event()?;
-
-        let grammar: ISpRecoGrammar = ctx.CreateGrammar(1)?;
-        let mut rule_handle = SPSTATEHANDLE::default();
-        let rule_name: Vec<u16> = "FridayCmd\0".encode_utf16().collect();
-        if grammar
-            .GetRule(
-                PCWSTR(rule_name.as_ptr()),
-                1,
-                (SPRAF_TopLevel.0 | SPRAF_Active.0) as u32,
-                true,
-                &mut rule_handle,
-            )
-            .is_ok()
-        {
-            for term in grammar_terms.iter().take(300) {
-                let clean = term.trim();
-                if clean.is_empty() || clean.len() > 48 {
-                    continue;
-                }
-                let w: Vec<u16> = clean.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut cur_state = from_state;
+        for (idx, word) in words.iter().enumerate() {
+            let w: Vec<u16> = word.encode_utf16().chain(std::iter::once(0)).collect();
+            let is_last = idx + 1 == words.len();
+            if is_last {
                 let _ = grammar.AddWordTransition(
-                    rule_handle,
-                    SPSTATEHANDLE::default(),
+                    cur_state,
+                    to_state,
                     PCWSTR(w.as_ptr()),
                     PCWSTR::null(),
                     SPWT_LEXICAL,
                     1.0,
                     std::ptr::null(),
                 );
+            } else {
+                let mut next_state = SPSTATEHANDLE::default();
+                if grammar.CreateNewState(cur_state, &mut next_state).is_ok() {
+                    if grammar
+                        .AddWordTransition(
+                            cur_state,
+                            next_state,
+                            PCWSTR(w.as_ptr()),
+                            PCWSTR::null(),
+                            SPWT_LEXICAL,
+                            1.0,
+                            std::ptr::null(),
+                        )
+                        .is_err()
+                    {
+                        return;
+                    }
+                    cur_state = next_state;
+                } else {
+                    return;
+                }
             }
-            let _ = grammar.Commit(0);
-            let _ = grammar.SetRuleState(PCWSTR(rule_name.as_ptr()), std::ptr::null_mut(), SPRS_ACTIVE);
+        }
+    }
+}
+
+pub fn recognize_pcm_offline_sapi(
+    pcm_i16: &[i16],
+    grammar_terms: &[String],
+) -> Result<Option<SttOutcome>> {
+    if pcm_i16.is_empty() {
+        return Ok(None);
+    }
+    let padded = prepare_sapi_padded_pcm(pcm_i16);
+
+    unsafe {
+        let _com_guard = ComApartmentGuard::enter_mta();
+        recognize_sapi_inner(&padded, grammar_terms)
+    }
+}
+
+unsafe fn recognize_sapi_inner(
+    padded_i16: &[i16],
+    grammar_terms: &[String],
+) -> Result<Option<SttOutcome>> {
+    let pcm_bytes: &[u8] = std::slice::from_raw_parts(
+        padded_i16.as_ptr() as *const u8,
+        std::mem::size_of_val(padded_i16),
+    );
+
+    let hmem = GlobalAlloc(GMEM_MOVEABLE, pcm_bytes.len());
+    if hmem.is_null() {
+        bail!("GlobalAlloc failed for SAPI audio stream");
+    }
+    let locked = GlobalLock(hmem) as *mut u8;
+    if locked.is_null() {
+        bail!("GlobalLock failed for SAPI stream");
+    }
+    std::ptr::copy_nonoverlapping(pcm_bytes.as_ptr(), locked, pcm_bytes.len());
+    GlobalUnlock(hmem);
+
+    let istream = CreateStreamOnHGlobal(windows::Win32::Foundation::HGLOBAL(hmem), true)
+        .context("CreateStreamOnHGlobal")?;
+    let sp_stream: ISpStream =
+        CoCreateInstance(&SpStream, None, CLSCTX_ALL).context("CoCreateInstance SpStream")?;
+    let wfx = WAVEFORMATEX {
+        wFormatTag: WAVE_FORMAT_PCM as u16,
+        nChannels: 1,
+        nSamplesPerSec: 16_000,
+        nAvgBytesPerSec: 32_000,
+        nBlockAlign: 2,
+        wBitsPerSample: 16,
+        cbSize: 0,
+    };
+    sp_stream
+        .SetBaseStream(&istream, &SPDFID_WAVEFORMATEX_GUID, &wfx)
+        .context("SpStream::SetBaseStream")?;
+
+    let recognizer: ISpRecognizer = CoCreateInstance(&SpInprocRecognizer, None, CLSCTX_ALL)
+        .context("CoCreateInstance SpInprocRecognizer")?;
+    let ctx: ISpRecoContext = recognizer
+        .CreateRecoContext()
+        .context("ISpRecognizer::CreateRecoContext")?;
+    // SAPI 5.4 requires SPFEI_FLAGCHECK = (1<<SPEI_RESERVED1) | (1<<SPEI_RESERVED2) on SetInterest masks!
+    let spfei_flagcheck =
+        (1u64 << (SPEI_RESERVED1.0 as u32)) | (1u64 << (SPEI_RESERVED2.0 as u32));
+    let interest = spfei_flagcheck
+        | (1u64 << (SPEI_RECOGNITION.0 as u32))
+        | (1u64 << (SPEI_HYPOTHESIS.0 as u32))
+        | (1u64 << (SPEI_FALSE_RECOGNITION.0 as u32))
+        | (1u64 << (SPEI_END_SR_STREAM.0 as u32));
+    ctx.SetInterest(interest, interest)
+        .context("ISpRecoContext::SetInterest")?;
+    ctx.SetNotifyWin32Event()
+        .context("ISpRecoContext::SetNotifyWin32Event")?;
+
+    // Build 3-stage Command-and-Control graph: [optional filler] -> <core command> -> [optional suffix]
+    // so both bare commands ("open zen") and natural speech ("please open chrome now") match FridayCmd!
+    let grammar: ISpRecoGrammar = ctx.CreateGrammar(1).context("CreateGrammar(1)")?;
+    let mut rule_handle = SPSTATEHANDLE::default();
+    let rule_name: Vec<u16> = "FridayCmd\0".encode_utf16().collect();
+    if grammar
+        .GetRule(
+            PCWSTR(rule_name.as_ptr()),
+            1,
+            (SPRAF_TopLevel.0 | SPRAF_Active.0) as u32,
+            true,
+            &mut rule_handle,
+        )
+        .is_ok()
+    {
+        let mut core_start = SPSTATEHANDLE::default();
+        let mut core_end = SPSTATEHANDLE::default();
+        let graph_ok = grammar.CreateNewState(rule_handle, &mut core_start).is_ok()
+            && grammar.CreateNewState(core_start, &mut core_end).is_ok();
+
+        let (cmd_from, cmd_to) = if graph_ok {
+            // Optional prefix transitions (including epsilon "")
+            for prefix in [
+                "",
+                "friday",
+                "hey friday",
+                "ok friday",
+                "okay friday",
+                "hi friday",
+                "yo friday",
+                "please",
+                "can you",
+                "could you",
+                "hey",
+            ] {
+                add_sapi_phrase(&grammar, rule_handle, core_start, prefix);
+            }
+            // Optional suffix transitions (including epsilon "")
+            for suffix in ["", "please", "now", "for me", "thanks"] {
+                add_sapi_phrase(&grammar, core_end, SPSTATEHANDLE::default(), suffix);
+            }
+            (core_start, core_end)
+        } else {
+            (rule_handle, SPSTATEHANDLE::default())
+        };
+
+        let static_cmds = [
+            "open zen", "open zen browser", "open chrome", "open edge", "open firefox", "open code", "open vscode",
+            "open notepad", "open calculator", "open explorer", "open terminal",
+            "open wordcraft", "open deckcraft", "open gridcraft", "open pdfcraft", "open filmcraft",
+            "launch zen", "launch chrome", "close zen", "focus zen",
+            "enable study mode", "disable study mode", "study mode", "study stats", "lock in",
+            "i am back", "already done", "going now", "namaz times",
+            "voice status", "voice test", "stop speaking", "stop talking", "pause talking",
+            "pause", "resume", "play", "mute", "unmute", "volume up", "volume down",
+            "skip intro", "skip op", "next episode", "health", "trim ram",
+            "take screenshot", "organize downloads", "dark mode", "light mode",
+            "solve screen", "analyze code", "game mode", "list plugins",
+            "hey", "hi", "hello", "wassup", "how are you", "what time is it", "tell me a joke",
+            "solve six plus seven", "jump to fourteen twenty five",
+        ];
+        for phrase in static_cmds {
+            add_sapi_phrase(&grammar, cmd_from, cmd_to, phrase);
         }
 
-        let dict_grammar: ISpRecoGrammar = ctx.CreateGrammar(2)?;
-        if dict_grammar.LoadDictation(PCWSTR::null(), SPLO_STATIC).is_ok() {
-            let _ = dict_grammar.SetDictationState(SPRS_ACTIVE);
+        for term in grammar_terms.iter().take(120) {
+            let clean: String = term
+                .trim()
+                .to_lowercase()
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == ' ')
+                .collect();
+            let clean = clean.trim();
+            if clean.is_empty() || clean.len() > 28 {
+                continue;
+            }
+            add_sapi_phrase(&grammar, cmd_from, cmd_to, clean);
+            add_sapi_phrase(&grammar, cmd_from, cmd_to, &format!("open {}", clean));
+            add_sapi_phrase(&grammar, cmd_from, cmd_to, &format!("launch {}", clean));
         }
+        let _ = grammar.Commit(0);
+        let _ = grammar.SetRuleState(PCWSTR(rule_name.as_ptr()), std::ptr::null_mut(), SPRS_ACTIVE);
+    }
 
-        let deadline = Instant::now() + Duration::from_millis(2500);
-        let mut best_text = String::new();
-        while Instant::now() < deadline {
-            let _ = ctx.WaitForNotifyEvent(250);
-            let mut ev = SPEVENT::default();
-            let mut fetched = 0u32;
-            while ctx.GetEvents(1, &mut ev, &mut fetched).is_ok() && fetched > 0 {
-                let eid = ev._bitfield & 0xFFFF;
-                if eid == SPEI_RECOGNITION.0 && ev.lParam.0 != 0 {
-                    let result = ISpRecoResult::from_raw(ev.lParam.0 as *mut core::ffi::c_void);
+    let dict_grammar: ISpRecoGrammar = ctx.CreateGrammar(2).context("CreateGrammar(2)")?;
+    if dict_grammar.LoadDictation(PCWSTR::null(), SPLO_STATIC).is_ok() {
+        let _ = dict_grammar.SetDictationState(SPRS_ACTIVE);
+    }
+
+    recognizer
+        .SetInput(&sp_stream, true)
+        .context("ISpRecognizer::SetInput")?;
+    let _ = recognizer.SetRecoState(SPRST_ACTIVE);
+
+    let deadline = Instant::now() + Duration::from_millis(2600);
+    let mut best_final = String::new();
+    let mut best_hypo = String::new();
+    let mut is_final_match = false;
+
+    while Instant::now() < deadline {
+        let _ = ctx.WaitForNotifyEvent(150);
+        let mut ev = SPEVENT::default();
+        let mut fetched = 0u32;
+        while ctx.GetEvents(1, &mut ev, &mut fetched).is_ok() && fetched > 0 {
+            let eid = ev._bitfield & 0xFFFF;
+            if (eid == SPEI_RECOGNITION.0 || eid == SPEI_HYPOTHESIS.0) && ev.lParam.0 != 0 {
+                let result = ISpRecoResult::from_raw(ev.lParam.0 as *mut core::ffi::c_void);
+                let mut ptext = windows::core::PWSTR::null();
+                let mut attrs = 0u8;
+                if result
+                    .GetText(0xFFFF_FFFF, 0xFFFF_FFFF, true, &mut ptext, Some(&mut attrs))
+                    .is_ok()
+                    && !ptext.is_null()
+                {
+                    let txt = ptext.to_string().unwrap_or_default();
+                    CoTaskMemFree(Some(ptext.0 as *const core::ffi::c_void));
+                    let tclean = txt.trim();
+                    if !tclean.is_empty() {
+                        if eid == SPEI_RECOGNITION.0 {
+                            best_final = tclean.to_string();
+                            is_final_match = true;
+                        } else if tclean.len() >= best_hypo.len() {
+                            best_hypo = tclean.to_string();
+                        }
+                    }
+                }
+            } else if eid == SPEI_FALSE_RECOGNITION.0 && ev.lParam.0 != 0 {
+                // Release lParam ownership cleanly
+                let result = ISpRecoResult::from_raw(ev.lParam.0 as *mut core::ffi::c_void);
+                if best_final.is_empty() && best_hypo.is_empty() {
                     let mut ptext = windows::core::PWSTR::null();
                     let mut attrs = 0u8;
                     if result
@@ -2059,31 +2830,34 @@ fn recognize_pcm_offline_sapi(pcm_i16: &[i16], grammar_terms: &[String]) -> Resu
                         let txt = ptext.to_string().unwrap_or_default();
                         CoTaskMemFree(Some(ptext.0 as *const core::ffi::c_void));
                         if !txt.trim().is_empty() {
-                            best_text = txt;
+                            best_hypo = txt.trim().to_string();
                         }
                     }
-                } else if eid == SPEI_END_SR_STREAM.0 {
-                    return Ok(best_text);
                 }
+            } else if eid == SPEI_END_SR_STREAM.0 {
+                let chosen = if !best_final.is_empty() { best_final } else { best_hypo };
+                if chosen.is_empty() {
+                    return Ok(None);
+                }
+                return Ok(Some(SttOutcome {
+                    raw_text: chosen,
+                    confidence: if is_final_match { 0.85 } else { 0.55 },
+                    engine: "sapi-5.4-offline",
+                }));
             }
         }
-        Ok(best_text)
     }
-}
 
-fn recognize_winrt_fallback(_grammar_terms: &[String]) -> Result<String> {
-    let recognizer = SpeechRecognizer::new()?;
-    if let Ok(topic) = SpeechRecognitionTopicConstraint::Create(
-        SpeechRecognitionScenario::Dictation,
-        &HSTRING::from("commands"),
-    ) {
-        if let Ok(constraints) = recognizer.Constraints() {
-            let _ = constraints.Append(&topic);
-        }
+    let chosen = if !best_final.is_empty() { best_final } else { best_hypo };
+    if chosen.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(SttOutcome {
+            raw_text: chosen,
+            confidence: if is_final_match { 0.80 } else { 0.50 },
+            engine: "sapi-5.4-offline",
+        }))
     }
-    let _ = recognizer.CompileConstraintsAsync()?.get()?;
-    let res = recognizer.RecognizeAsync()?.get()?;
-    Ok(res.Text()?.to_string())
 }
 
 #[cfg(feature = "local-whisper")]
@@ -2177,10 +2951,18 @@ mod tests {
         );
         assert_eq!(
             normalize_spoken_command("Open Zen.", &terms),
-            "Open Zen"
+            "open zen"
+        );
+        assert_eq!(
+            normalize_spoken_command("yo friday open zen", &terms),
+            "open zen"
         );
         assert_eq!(
             normalize_spoken_command("Hey Friday, open then please!", &terms),
+            "open zen"
+        );
+        assert_eq!(
+            normalize_spoken_command("Open send!", &terms),
             "open zen"
         );
         assert_eq!(
@@ -2268,5 +3050,194 @@ mod tests {
         engine.set_muted(false);
         assert!(!engine.is_muted());
         engine.shutdown();
+    }
+
+    #[test]
+    fn test_wasapi_48khz_stereo_f32_to_16khz_mono_i16_resampler() {
+        // Generate 100 ms (4800 frames) of 48 kHz 32-bit float stereo 440 Hz tone
+        let spec = AudioMixSpec {
+            sample_rate: 48_000,
+            channels: 2,
+            bits_per_sample: 32,
+            block_align: 8,
+            is_float: true,
+        };
+        let frames = 4800usize;
+        let mut raw = Vec::with_capacity(frames * 8);
+        for f in 0..frames {
+            let s = 0.45 * (2.0 * PI * 440.0 * f as f32 / 48_000.0).sin();
+            raw.extend_from_slice(&s.to_le_bytes()); // L
+            raw.extend_from_slice(&s.to_le_bytes()); // R
+        }
+
+        let mut mono = Vec::new();
+        let mut out_16k = Vec::new();
+        let mut out_f32 = Vec::new();
+        let post_rms = convert_wasapi_packet_to_16k_mono(
+            &raw,
+            frames,
+            &spec,
+            &mut mono,
+            &mut out_16k,
+            &mut out_f32,
+        );
+        assert_eq!(out_16k.len(), 1600); // Exact 3:1 downsample (100ms @ 16kHz)
+        assert!(post_rms > 0.25 && post_rms < 0.40, "Unexpected RMS: {}", post_rms);
+
+        // Also test 16-bit integer PCM 44.1kHz stereo -> 16kHz mono i16
+        let spec_i16 = AudioMixSpec {
+            sample_rate: 44_100,
+            channels: 2,
+            bits_per_sample: 16,
+            block_align: 4,
+            is_float: false,
+        };
+        let mut raw16 = Vec::new();
+        for f in 0..4410usize {
+            let s = (0.5 * 32767.0 * (2.0 * PI * 300.0 * f as f32 / 44_100.0).sin()) as i16;
+            raw16.extend_from_slice(&s.to_le_bytes());
+            raw16.extend_from_slice(&s.to_le_bytes());
+        }
+        let rms16 = convert_wasapi_packet_to_16k_mono(
+            &raw16,
+            4410,
+            &spec_i16,
+            &mut mono,
+            &mut out_16k,
+            &mut out_f32,
+        );
+        assert_eq!(out_16k.len(), 1600);
+        assert!(rms16 > 0.30);
+    }
+
+    #[test]
+    fn test_voice_state_machine_five_consecutive_utterances() {
+        let tmp = std::env::temp_dir().join("friday_voice_sm_test");
+        let _ = std::fs::remove_dir_all(&tmp);
+        let _ = std::fs::create_dir_all(&tmp);
+        let paths = AppPaths {
+            exe_dir: tmp.clone(),
+            data_dir: tmp.clone(),
+            db_path: tmp.join("t.db"),
+            vault_path: tmp.join("v.zst"),
+            notes_dir: tmp.join("notes"),
+        };
+        let terms = vec!["zen".into(), "chrome".into()];
+        let mut sm = VoiceStateCoordinator::new(Duration::from_millis(220));
+        assert_eq!(sm.state, VoicePipelineState::Listening);
+
+        // Utterance 1: normal valid command without wake word
+        let r1 = sm.process_utterance(
+            UtteranceJob { pcm_16k: vec![1000; 8000], post_rms: 0.2, duration_ms: 500 },
+            Some(&paths),
+            &terms,
+            |_| Ok(Some(SttOutcome { raw_text: "Open Zen.".into(), confidence: 0.9, engine: "mock" })),
+        );
+        assert!(matches!(r1, UtteranceProcessResult::Dispatched { ref normalized, .. } if normalized == "open zen"));
+        assert_eq!(sm.state, VoicePipelineState::Listening);
+
+        // Utterance 2: empty/noise audio -> must reset to Listening cleanly!
+        let r2 = sm.process_utterance(
+            UtteranceJob { pcm_16k: vec![50; 4800], post_rms: 0.02, duration_ms: 300 },
+            Some(&paths),
+            &terms,
+            |_| Ok(None),
+        );
+        assert!(matches!(r2, UtteranceProcessResult::Empty { .. }));
+        assert_eq!(sm.state, VoicePipelineState::Listening);
+
+        // Utterance 3: simulated slow STT timeout -> must enforce timeout and reset to Listening!
+        let r3 = sm.process_utterance(
+            UtteranceJob { pcm_16k: vec![900; 8000], post_rms: 0.18, duration_ms: 500 },
+            Some(&paths),
+            &terms,
+            |_| {
+                thread::sleep(Duration::from_millis(550));
+                Ok(None)
+            },
+        );
+        assert!(matches!(r3, UtteranceProcessResult::TimedOut { .. }));
+        assert_eq!(sm.state, VoicePipelineState::Listening);
+
+        // Utterance 4: simulated STT error -> must reset to Listening!
+        let r4 = sm.process_utterance(
+            UtteranceJob { pcm_16k: vec![900; 8000], post_rms: 0.18, duration_ms: 500 },
+            Some(&paths),
+            &terms,
+            |_| Err("transient COM error".into()),
+        );
+        assert!(matches!(r4, UtteranceProcessResult::Error { .. }));
+        assert_eq!(sm.state, VoicePipelineState::Listening);
+
+        // Utterance 5: subsequent command right after error & timeout MUST STILL DISPATCH!
+        let r5 = sm.process_utterance(
+            UtteranceJob { pcm_16k: vec![1000; 8000], post_rms: 0.21, duration_ms: 500 },
+            Some(&paths),
+            &terms,
+            |_| Ok(Some(SttOutcome { raw_text: "Open then".into(), confidence: 0.85, engine: "mock" })),
+        );
+        assert!(matches!(r5, UtteranceProcessResult::Dispatched { ref normalized, .. } if normalized == "open zen"));
+        assert_eq!(sm.state, VoicePipelineState::Listening);
+        assert_eq!(sm.utterances_handled, 5);
+
+        let log_txt = std::fs::read_to_string(voice_debug_log_path(&paths)).unwrap();
+        assert!(log_txt.contains("STT_START"));
+        assert!(log_txt.contains("STT_RESULT"));
+        assert!(log_txt.contains("DISPATCH_SENT"));
+        assert!(log_txt.contains("STT_EMPTY"));
+        assert!(log_txt.contains("STT_TIMEOUT"));
+        assert!(log_txt.contains("STATE_RESET -> LISTENING"));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_sapi_offline_end_to_end_with_synthesized_speech() {
+        let paths = AppPaths::resolve();
+        let Some(pp) = paths.resolve_piper() else {
+            return;
+        };
+        let sr = pp
+            .config
+            .as_ref()
+            .and_then(|c| read_piper_sample_rate(c))
+            .unwrap_or(22_050);
+
+        let spec = AudioMixSpec {
+            sample_rate: sr,
+            channels: 1,
+            bits_per_sample: 16,
+            block_align: 2,
+            is_float: false,
+        };
+        let terms = vec!["zen".into(), "chrome".into(), "notepad".into()];
+        for (spoken, expected) in [
+            ("Please open chrome now.", "open chrome"),
+            ("Open zen.", "open zen"),
+        ] {
+            let raw_pcm = synthesize_piper_raw_pcm(&pp, spoken).unwrap();
+            let frames = raw_pcm.len() / 2;
+            let mut mono = Vec::new();
+            let mut pcm_16k = Vec::new();
+            let mut f32_buf = Vec::new();
+            let rms = convert_wasapi_packet_to_16k_mono(
+                &raw_pcm,
+                frames,
+                &spec,
+                &mut mono,
+                &mut pcm_16k,
+                &mut f32_buf,
+            );
+            assert!(rms > 0.05);
+
+            let res = recognize_pcm_offline_sapi(&pcm_16k, &terms).unwrap();
+            println!("Live SAPI 5.4 decoded Piper sample ({}): {:?}", spoken, res);
+            let stt = res.expect("SAPI 5.4 should decode synthesized command");
+            let norm = normalize_spoken_command(&stt.raw_text, &terms);
+            assert_eq!(
+                norm, expected,
+                "Expected '{}' for spoken '{}', raw={:?}, norm={}",
+                expected, spoken, stt.raw_text, norm
+            );
+        }
     }
 }

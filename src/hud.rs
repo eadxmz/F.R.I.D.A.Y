@@ -204,7 +204,7 @@ pub struct HudInner {
     pub sel_anchor: Option<usize>,
     pub caret_visible: bool,
     pub pending_command: Option<String>,
-    pub pending_voice_text: Option<String>,
+    pub pending_voice_queue: VecDeque<String>,
     pub cmd_history: Vec<String>,
     pub history_cursor: Option<usize>,
     pub clipboard_ring: VecDeque<String>,
@@ -261,7 +261,7 @@ impl Default for HudState {
                 sel_anchor: None,
                 caret_visible: true,
                 pending_command: None,
-                pending_voice_text: None,
+                pending_voice_queue: VecDeque::new(),
                 cmd_history: Vec::new(),
                 history_cursor: None,
                 clipboard_ring: VecDeque::with_capacity(15),
@@ -360,6 +360,32 @@ impl HudState {
 
     pub fn take_pending_command(&self) -> Option<String> {
         self.inner.lock().ok().and_then(|mut g| g.pending_command.take())
+    }
+
+    pub fn push_voice_transcript(&self, txt: String) {
+        if let Ok(mut g) = self.inner.lock() {
+            if g.pending_voice_queue.len() >= 8 {
+                g.pending_voice_queue.pop_front();
+            }
+            g.pending_voice_queue.push_back(txt);
+        }
+    }
+
+    pub fn pop_voice_transcript(&self) -> Option<String> {
+        self.inner.lock().ok().and_then(|mut g| g.pending_voice_queue.pop_front())
+    }
+
+    pub fn ensure_voice_visible_bar(&self, hwnd: HWND, active: bool) {
+        if let Ok(mut g) = self.inner.lock() {
+            if active && g.mode == HudMode::Orb {
+                g.mode = HudMode::HoverBar;
+                recompute_target_size(&mut g);
+            } else if !active && g.mode == HudMode::HoverBar && g.drawer_title.is_none() && g.input_text.is_empty() {
+                g.mode = HudMode::Orb;
+                recompute_target_size(&mut g);
+            }
+        }
+        start_anim_if_needed(hwnd, self);
     }
 
     pub fn push_clipboard(&self, item: String) {
@@ -2931,12 +2957,12 @@ unsafe extern "system" fn hud_wnd_proc(
         WM_DESTROY => {
             let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut WindowCtx;
             if !ptr.is_null() {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                 let ctx = Box::from_raw(ptr);
                 if let Some(th) = ctx.tray_hwnd {
                     DestroyWindow(th);
                 }
                 drop(ctx);
-                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             }
             remove_system_tray_icon(hwnd);
             PostQuitMessage(0);

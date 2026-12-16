@@ -433,11 +433,16 @@ fn run() -> Result<()> {
                                 let grammar = core.launcher.grammar_terms();
                                 let normalized =
                                     voice::normalize_spoken_command(&raw_voice, &grammar);
+                                voice::log_voice_event(
+                                    &core.paths,
+                                    &format!("EXEC_VOICE (raw=\"{}\" -> cmd=\"{}\")", raw_voice.trim(), normalized),
+                                );
                                 hud_state_w.set_status(format!(
                                     "Heard: \"{}\" -> {}",
                                     raw_voice.trim(),
                                     normalized
                                 ));
+                                post_ui(hud_hwnd_raw, hud::WM_APP_VOICE_RMS);
                                 run_command_job(
                                     &mut core,
                                     &normalized,
@@ -446,6 +451,10 @@ fn run() -> Result<()> {
                                     &inbox_w,
                                     hud_hwnd_raw,
                                 );
+                                if voice_w_active_hint(&hud_state_w) {
+                                    hud_state_w.set_status("LISTENING (WASAPI 16kHz)...");
+                                    post_ui(hud_hwnd_raw, hud::WM_APP_VOICE_RMS);
+                                }
                             }
                             WorkerJob::ScreenOcr => {
                                 let outcome = match vision_ocr::read_screen_multilayer(
@@ -781,12 +790,7 @@ fn run() -> Result<()> {
                     }
                 }
                 hud::WM_APP_VOICE_TEXT => {
-                    let spoken = hud_state
-                        .inner
-                        .lock()
-                        .ok()
-                        .and_then(|mut g| g.pending_voice_text.take());
-                    if let Some(txt) = spoken {
+                    while let Some(txt) = hud_state.pop_voice_transcript() {
                         hud_state.set_status(format!("Heard: \"{}\"", txt));
                         hud::start_anim_if_needed(hud_hwnd, &hud_state);
                         let _ = worker_tx.send(WorkerJob::ExecVoice(txt));
@@ -866,7 +870,7 @@ fn run() -> Result<()> {
                             voice_in.stop();
                             hud_state.listening.store(false, Ordering::Relaxed);
                             hud_state.set_status("F.R.I.D.A.Y. // Ready");
-                            hud::start_anim_if_needed(hud_hwnd, &hud_state);
+                            hud_state.ensure_voice_visible_bar(hud_hwnd, false);
                             sys_gov::trim_working_set();
                         } else {
                             match voice::check_microphone_permission() {
@@ -885,11 +889,12 @@ fn run() -> Result<()> {
                                         ShowWindow(hud_hwnd, SW_SHOWNOACTIVATE);
                                     }
                                     hud_state.set_status("LISTENING (WASAPI 16kHz)...");
-                                    hud::start_anim_if_needed(hud_hwnd, &hud_state);
+                                    hud_state.ensure_voice_visible_bar(hud_hwnd, true);
 
                                     let hud_hwnd_raw = hud_hwnd as isize;
                                     let tts_clone = tts.clone();
                                     let state_clone = hud_state.clone();
+                                    let status_state_clone = hud_state.clone();
                                     let inbox_clone = ui_inbox.clone();
 
                                     let on_barge = Arc::new(move || {
@@ -900,10 +905,12 @@ fn run() -> Result<()> {
                                     let on_rms = Arc::new(move |_rms: f32| {
                                         post_ui(hud_hwnd_raw, hud::WM_APP_VOICE_RMS);
                                     });
+                                    let on_status = Arc::new(move |msg: String| {
+                                        status_state_clone.set_status(msg);
+                                        post_ui(hud_hwnd_raw, hud::WM_APP_VOICE_RMS);
+                                    });
                                     let on_transcript = Arc::new(move |txt: String| {
-                                        if let Ok(mut g) = state_clone.inner.lock() {
-                                            g.pending_voice_text = Some(txt);
-                                        }
+                                        state_clone.push_voice_transcript(txt);
                                         post_ui(hud_hwnd_raw, hud::WM_APP_VOICE_TEXT);
                                     });
                                     let on_err = Arc::new(move |err: String| {
@@ -919,6 +926,7 @@ fn run() -> Result<()> {
                                         hud_state.speaking.clone(),
                                         on_barge,
                                         on_rms,
+                                        on_status,
                                         on_transcript,
                                         on_err,
                                     );
@@ -977,4 +985,9 @@ fn run() -> Result<()> {
     }
 
     Ok(())
+}
+
+#[inline]
+fn voice_w_active_hint(hud_state: &hud::HudState) -> bool {
+    hud_state.listening.load(Ordering::Relaxed)
 }
