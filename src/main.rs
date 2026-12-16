@@ -770,6 +770,14 @@ fn run() -> Result<()> {
                     if let Some(out) = outcome {
                         if out.status_line == "__toggle_game_lock" {
                             hud::toggle_game_lock(hud_hwnd, &hud_state);
+                        } else if out.status_line == "__overlay_on" {
+                            hud::set_overlay_topmost(hud_hwnd, overlay_hwnd, &hud_state, true);
+                        } else if out.status_line == "__overlay_off" {
+                            hud::set_overlay_topmost(hud_hwnd, overlay_hwnd, &hud_state, false);
+                        } else if out.status_line == "__toggle_overlay" {
+                            hud::toggle_overlay_topmost(hud_hwnd, overlay_hwnd, &hud_state);
+                        } else if out.status_line == "__toggle_recording" {
+                            hud::toggle_capture_recordable(hud_hwnd, overlay_hwnd, &hud_state);
                         } else if out.status_line == "__study_collapse_to_lecture" {
                             hud_state.set_status("Returned focus to active study lecture");
                             hud::collapse_to_orb(hud_hwnd, &hud_state);
@@ -832,6 +840,12 @@ fn run() -> Result<()> {
                 hud::WM_APP_TRAY_CMD => match msg.wParam & 0xFFFF {
                     hud::CMD_TRAY_PALETTE => hud::open_command_palette(hud_hwnd, &hud_state),
                     hud::CMD_TRAY_TOGGLE_HUD => hud::toggle_hud_visibility(hud_hwnd, &hud_state),
+                    hud::CMD_TRAY_TOGGLE_OVERLAY => {
+                        hud::toggle_overlay_topmost(hud_hwnd, overlay_hwnd, &hud_state)
+                    }
+                    hud::CMD_TRAY_TOGGLE_RECORDING => {
+                        hud::toggle_capture_recordable(hud_hwnd, overlay_hwnd, &hud_state)
+                    }
                     hud::CMD_TRAY_GAME_LOCK => hud::toggle_game_lock(hud_hwnd, &hud_state),
                     hud::CMD_TRAY_STUDY_MODE => {
                         let _ = worker_tx.send(WorkerJob::ExecCommand("toggle study mode".into()));

@@ -106,6 +106,22 @@ impl AssistantCore {
         }
         let lower = cmd.to_lowercase();
 
+        match lower.as_str() {
+            "overlay on" | "turn on overlay" | "enable overlay" | "always on top" => {
+                return Ok(CommandOutcome::simple("__overlay_on"));
+            }
+            "overlay off" | "turn off overlay" | "disable overlay" | "unpin overlay" => {
+                return Ok(CommandOutcome::simple("__overlay_off"));
+            }
+            "toggle overlay" => {
+                return Ok(CommandOutcome::simple("__toggle_overlay"));
+            }
+            "toggle screen recording" | "toggle recording visibility" | "allow screen recording" => {
+                return Ok(CommandOutcome::simple("__toggle_recording"));
+            }
+            _ => {}
+        }
+
         // Special internal UI button actions
         if let Some(rest) = cmd.strip_prefix("__accept_workflow:") {
             if let Some((trig, acts)) = rest.split_once('|') {

@@ -44,8 +44,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use crate::hud::{
     CMD_TRAY_DEV_MODE, CMD_TRAY_GAME_LOCK, CMD_TRAY_OPEN_EXPORTS, CMD_TRAY_PALETTE,
     CMD_TRAY_QUIT, CMD_TRAY_REPAIR_VOICE, CMD_TRAY_STUDY_MODE, CMD_TRAY_STUDY_STATS,
-    CMD_TRAY_TOGGLE_HUD, CMD_TRAY_TRIM_RAM, CMD_TRAY_VOICE_MUTE, CMD_TRAY_VOICE_TEST,
-    WM_APP_TRAY_CMD,
+    CMD_TRAY_TOGGLE_HUD, CMD_TRAY_TOGGLE_OVERLAY, CMD_TRAY_TOGGLE_RECORDING, CMD_TRAY_TRIM_RAM,
+    CMD_TRAY_VOICE_MUTE, CMD_TRAY_VOICE_TEST, WM_APP_TRAY_CMD,
 };
 
 const WM_MOUSELEAVE_TRAY: u32 = 0x02A3;
@@ -57,6 +57,9 @@ pub struct TrayMenuSnapshot {
     pub status_label: String,
     pub status_accent_kind: u8, // 0=blue, 1=amber, 2=green, 3=purple
     pub subtitle: String,
+    pub hud_visible: bool,
+    pub overlay_topmost: bool,
+    pub capture_recordable: bool,
     pub study_locked: bool,
     pub game_lock: bool,
     pub tts_muted: bool,
@@ -162,6 +165,9 @@ pub fn create_tray_menu_window(owner_hwnd: HWND) -> Result<HWND> {
             status_label: "READY".into(),
             status_accent_kind: 0,
             subtitle: "Pure local offline engine".into(),
+            hud_visible: true,
+            overlay_topmost: true,
+            capture_recordable: true,
             study_locked: false,
             game_lock: false,
             tts_muted: false,
@@ -273,9 +279,27 @@ fn build_menu_rows(snap: &TrayMenuSnapshot) -> Vec<MenuRowKind> {
         MenuRowKind::Item {
             cmd_id: CMD_TRAY_TOGGLE_HUD,
             glyph: 1,
-            label: "Show / Hide Floating Orb".into(),
-            badge: None,
-            badge_accent: 0,
+            label: "Floating Orb Overlay".into(),
+            badge: Some(if snap.hud_visible { "ON".into() } else { "OFF".into() }),
+            badge_accent: if snap.hud_visible { 3 } else { 0 },
+            enabled: true,
+            disabled_tip: None,
+        },
+        MenuRowKind::Item {
+            cmd_id: CMD_TRAY_TOGGLE_OVERLAY,
+            glyph: 1,
+            label: "Always-On-Top Overlay".into(),
+            badge: Some(if snap.overlay_topmost { "ON".into() } else { "OFF".into() }),
+            badge_accent: if snap.overlay_topmost { 1 } else { 0 },
+            enabled: true,
+            disabled_tip: None,
+        },
+        MenuRowKind::Item {
+            cmd_id: CMD_TRAY_TOGGLE_RECORDING,
+            glyph: 7,
+            label: "Recordable UI (Capture)".into(),
+            badge: Some(if snap.capture_recordable { "ON".into() } else { "HIDDEN".into() }),
+            badge_accent: if snap.capture_recordable { 3 } else { 4 },
             enabled: true,
             disabled_tip: None,
         },
@@ -905,16 +929,29 @@ mod tests {
         let (tx, ty) = compute_popup_pos(288, 360, top_icon, POINT { x: 1212, y: 20 }, RECT { left: 0, top: 44, right: 1920, bottom: 1080 });
         assert!(tx >= 8 && ty >= 48);
 
-        // Verify Quit disabled when Study Mode locked
+        // Verify Quit disabled when Study Mode locked & overlay toggles exist cleanly
         let locked_rows = build_menu_rows(&TrayMenuSnapshot {
             status_label: "STUDY LOCKED".into(),
             status_accent_kind: 1,
             subtitle: "Physics | 14m".into(),
+            hud_visible: true,
+            overlay_topmost: false,
+            capture_recordable: true,
             study_locked: true,
             game_lock: false,
             tts_muted: false,
             voice_repair_needed: false,
         });
+        let overlay_badge = locked_rows.iter().find_map(|r| match r {
+            MenuRowKind::Item { cmd_id, badge, .. } if *cmd_id == CMD_TRAY_TOGGLE_OVERLAY => badge.clone(),
+            _ => None,
+        });
+        assert_eq!(overlay_badge.as_deref(), Some("OFF"));
+        let rec_badge = locked_rows.iter().find_map(|r| match r {
+            MenuRowKind::Item { cmd_id, badge, .. } if *cmd_id == CMD_TRAY_TOGGLE_RECORDING => badge.clone(),
+            _ => None,
+        });
+        assert_eq!(rec_badge.as_deref(), Some("ON"));
         let quit_row = locked_rows
             .iter()
             .find_map(|r| match r {

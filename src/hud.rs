@@ -4,7 +4,7 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use windows::core::{Interface, PCWSTR};
-use windows::Win32::Foundation::{COLORREF, HWND as WIN_HWND, POINT as WIN_POINT, SIZE as WIN_SIZE};
+use windows::Win32::Foundation::{COLORREF, HWND as WIN_HWND, POINT as WIN_POINT, SIZE as WIN_SIZE, WPARAM as WIN_WPARAM, LPARAM as WIN_LPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F,
 };
@@ -50,8 +50,8 @@ use windows::Win32::Graphics::Imaging::{
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 use windows::Win32::UI::Shell::{SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON, SHGFI_SMALLICON};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DestroyIcon, SetWindowDisplayAffinity, UpdateLayeredWindow, ULW_ALPHA, WDA_EXCLUDEFROMCAPTURE,
-    WS_EX_NOREDIRECTIONBITMAP,
+    DestroyIcon, SendMessageTimeoutW, SetWindowDisplayAffinity, UpdateLayeredWindow,
+    SMTO_ABORTIFHUNG, ULW_ALPHA, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WS_EX_NOREDIRECTIONBITMAP,
 };
 
 use windows_sys::Win32::Foundation::{COLORREF as SYS_COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -78,10 +78,11 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetSystemMetrics, GetWindowLongPtrW, GetWindowThreadProcessId, KillTimer, LoadIconW,
     LoadImageW, PostMessageW, PostQuitMessage, RegisterClassExW, SetForegroundWindow,
     SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    ShowWindowAsync, CS_HREDRAW, CS_VREDRAW, GWL_EXSTYLE, GWLP_USERDATA, HWND_TOPMOST,
-    IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTCOLOR, LR_SHARED, LWA_COLORKEY, MA_ACTIVATE,
-    MA_NOACTIVATE, SC_CLOSE, SM_CXSCREEN, SM_CYSCREEN, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, WA_INACTIVE,
+    ShowWindowAsync, CS_HREDRAW, CS_VREDRAW, GWL_EXSTYLE, GWLP_USERDATA, HWND_NOTOPMOST,
+    HWND_TOPMOST, IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTCOLOR, LR_SHARED, LWA_COLORKEY,
+    MA_ACTIVATE, MA_NOACTIVATE, SC_CLOSE, SM_CXSCREEN, SM_CYSCREEN, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE,
+    WA_INACTIVE,
     WM_ACTIVATE, WM_APP, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_DESTROY, WM_DPICHANGED,
     WM_ENDSESSION, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE,
     WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_PAINT, WM_QUERYENDSESSION, WM_RBUTTONUP,
@@ -112,6 +113,7 @@ pub const WM_APP_VIDEO_PROGRESS: u32 = WM_APP + 8;
 pub const WM_APP_CLIPBOARD_PING: u32 = WM_APP + 9;
 pub const WM_APP_TRAY_CMD: u32 = WM_APP + 10;
 pub const WM_APP_ORB_MOVED: u32 = WM_APP + 11;
+pub const WM_APP_CAPTURE_HIDE: u32 = WM_APP + 12;
 
 pub const CMD_TRAY_PALETTE: usize = 1000;
 pub const CMD_TRAY_TOGGLE_HUD: usize = 1001;
@@ -125,6 +127,8 @@ pub const CMD_TRAY_VOICE_MUTE: usize = 1008;
 pub const CMD_TRAY_REPAIR_VOICE: usize = 1009;
 pub const CMD_TRAY_STUDY_STATS: usize = 1010;
 pub const CMD_TRAY_OPEN_EXPORTS: usize = 1011;
+pub const CMD_TRAY_TOGGLE_OVERLAY: usize = 1012;
+pub const CMD_TRAY_TOGGLE_RECORDING: usize = 1013;
 
 const TIMER_ANIM_ID: usize = 10;
 const TIMER_CARET_ID: usize = 11;
@@ -178,6 +182,8 @@ struct HitZone {
 
 pub struct HudState {
     pub visible: AtomicBool,
+    pub overlay_topmost: AtomicBool,
+    pub capture_recordable: AtomicBool,
     pub palette_open: AtomicBool,
     pub game_lock: AtomicBool,
     pub listening: AtomicBool,
@@ -238,6 +244,8 @@ impl Default for HudState {
     fn default() -> Self {
         Self {
             visible: AtomicBool::new(true),
+            overlay_topmost: AtomicBool::new(true),
+            capture_recordable: AtomicBool::new(true),
             palette_open: AtomicBool::new(false),
             game_lock: AtomicBool::new(false),
             listening: AtomicBool::new(false),
@@ -1798,8 +1806,13 @@ pub fn create_hud_window(state: Arc<HudState>, saved_orb_pos: Option<(i32, i32)>
         if hwnd.is_null() {
             bail!("CreateWindowExW failed for HUD");
         }
-        // Exclude F.R.I.D.A.Y. HUD from DXGI Desktop Duplication & screenshots
-        let _ = SetWindowDisplayAffinity(WIN_HWND(hwnd), WDA_EXCLUDEFROMCAPTURE);
+        // Allow UI screen recording by default (`WDA_NONE`); temporary OCR self-exclusion runs via `WM_APP_CAPTURE_HIDE`.
+        let affinity = if state.capture_recordable.load(Ordering::Relaxed) {
+            WDA_NONE
+        } else {
+            WDA_EXCLUDEFROMCAPTURE
+        };
+        let _ = SetWindowDisplayAffinity(WIN_HWND(hwnd), affinity);
 
         let dpi = GetDpiForWindow(hwnd).max(96) as f32;
         let px_w = (ORB_SIZE * dpi / 96.0).round() as u32;
@@ -1826,8 +1839,9 @@ pub fn create_hud_window(state: Arc<HudState>, saved_orb_pos: Option<(i32, i32)>
     }
 }
 
-unsafe fn set_window_interactive_styles(hwnd: HWND, interactive: bool, click_through: bool) {
+unsafe fn set_window_interactive_styles(hwnd: HWND, state: &HudState, interactive: bool, click_through: bool) {
     const WS_EX_NOREDIRECTIONBITMAP_FLAG: u32 = 0x0020_0000;
+    let use_topmost = state.overlay_topmost.load(Ordering::Relaxed) || state.game_lock.load(Ordering::Relaxed);
     let mut style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
     if interactive {
         style &= !WS_EX_NOACTIVATE;
@@ -1843,9 +1857,10 @@ unsafe fn set_window_interactive_styles(hwnd: HWND, interactive: bool, click_thr
         style &= !WS_EX_TRANSPARENT;
     }
     SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style as isize);
+    let z_after = if use_topmost { HWND_TOPMOST } else { HWND_NOTOPMOST };
     SetWindowPos(
         hwnd,
-        HWND_TOPMOST,
+        z_after,
         0,
         0,
         0,
@@ -1858,7 +1873,7 @@ unsafe fn focus_hud_window(hwnd: HWND, state: &HudState) {
     if state.game_lock.load(Ordering::Relaxed) {
         return;
     }
-    set_window_interactive_styles(hwnd, true, false);
+    set_window_interactive_styles(hwnd, state, true, false);
     ShowWindow(hwnd, SW_SHOW);
     let fg = GetForegroundWindow();
     let cur_tid = GetCurrentThreadId();
@@ -1905,7 +1920,12 @@ unsafe fn apply_window_bounds(
     } else {
         SWP_SHOWWINDOW
     };
-    SetWindowPos(hwnd, HWND_TOPMOST, pos_x, pos_y, pw, ph, flags);
+    let z_after = if state.overlay_topmost.load(Ordering::Relaxed) || state.game_lock.load(Ordering::Relaxed) {
+        HWND_TOPMOST
+    } else {
+        HWND_NOTOPMOST
+    };
+    SetWindowPos(hwnd, z_after, pos_x, pos_y, pw, ph, flags);
 }
 
 fn render_hwnd_now(hwnd: HWND) {
@@ -2007,7 +2027,7 @@ pub fn collapse_to_orb(hwnd: HWND, state: &HudState) {
         KillTimer(hwnd, TIMER_HOVER_COLLAPSE_ID);
         KillTimer(hwnd, TIMER_HOVER_EXPAND_ID);
         let locked = state.game_lock.load(Ordering::Relaxed);
-        set_window_interactive_styles(hwnd, false, locked);
+        set_window_interactive_styles(hwnd, state, false, locked);
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
     }
     start_anim_if_needed(hwnd, state);
@@ -2050,7 +2070,7 @@ pub fn toggle_game_lock(hwnd: HWND, state: &HudState) {
             KillTimer(hwnd, TIMER_CARET_ID);
             KillTimer(hwnd, TIMER_HOVER_COLLAPSE_ID);
             KillTimer(hwnd, TIMER_HOVER_EXPAND_ID);
-            set_window_interactive_styles(hwnd, false, true);
+            set_window_interactive_styles(hwnd, state, false, true);
             let dpi = GetDpiForWindow(hwnd).max(96) as f32;
             apply_window_bounds(hwnd, state, ORB_SIZE, ORB_SIZE, dpi, true);
             render_hwnd_now(hwnd);
@@ -2060,11 +2080,72 @@ pub fn toggle_game_lock(hwnd: HWND, state: &HudState) {
             g.status_text = "F.R.I.D.A.Y. // Ready".into();
         }
         unsafe {
-            set_window_interactive_styles(hwnd, false, false);
+            set_window_interactive_styles(hwnd, state, false, false);
             ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         }
     }
     start_anim_if_needed(hwnd, state);
+}
+
+pub fn set_overlay_topmost(hwnd: HWND, overlay_hwnd: HWND, state: &HudState, enable: bool) {
+    state.overlay_topmost.store(enable, Ordering::Relaxed);
+    if !enable && state.game_lock.load(Ordering::Relaxed) {
+        state.game_lock.store(false, Ordering::Relaxed);
+    }
+    let z_after = if enable { HWND_TOPMOST } else { HWND_NOTOPMOST };
+    if let Ok(mut g) = state.inner.lock() {
+        g.status_text = if enable {
+            "Overlay Always-On-Top: ON".into()
+        } else {
+            "Overlay Always-On-Top: OFF (Recordable Normal Window)".into()
+        };
+    }
+    unsafe {
+        let palette = state.palette_open.load(Ordering::Relaxed);
+        let locked = state.game_lock.load(Ordering::Relaxed);
+        set_window_interactive_styles(hwnd, state, palette, locked);
+        if !overlay_hwnd.is_null() {
+            SetWindowPos(
+                overlay_hwnd,
+                z_after,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+        }
+        if enable && !state.visible.load(Ordering::Relaxed) {
+            state.visible.store(true, Ordering::Relaxed);
+            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
+    }
+    render_hwnd_now(hwnd);
+}
+
+pub fn toggle_overlay_topmost(hwnd: HWND, overlay_hwnd: HWND, state: &HudState) {
+    let now_topmost = !state.overlay_topmost.load(Ordering::Relaxed);
+    set_overlay_topmost(hwnd, overlay_hwnd, state, now_topmost);
+}
+
+pub fn toggle_capture_recordable(hwnd: HWND, overlay_hwnd: HWND, state: &HudState) {
+    let now_rec = !state.capture_recordable.load(Ordering::Relaxed);
+    state.capture_recordable.store(now_rec, Ordering::Relaxed);
+    let affinity = if now_rec { WDA_NONE } else { WDA_EXCLUDEFROMCAPTURE };
+    if let Ok(mut g) = state.inner.lock() {
+        g.status_text = if now_rec {
+            "UI Screen Recording: ON (Visible to Recorders)".into()
+        } else {
+            "UI Screen Recording: OFF (Hidden from Capture)".into()
+        };
+    }
+    unsafe {
+        let _ = SetWindowDisplayAffinity(WIN_HWND(hwnd), affinity);
+        if !overlay_hwnd.is_null() {
+            let _ = SetWindowDisplayAffinity(WIN_HWND(overlay_hwnd), affinity);
+        }
+    }
+    render_hwnd_now(hwnd);
 }
 
 pub fn toggle_hud_visibility(hwnd: HWND, state: &HudState) {
@@ -2811,10 +2892,16 @@ unsafe extern "system" fn hud_wnd_proc(
                         } else if !idx_s.is_empty() {
                             sub_parts.push(idx_s);
                         }
+                        let hud_visible = ctx.state.visible.load(Ordering::Relaxed);
+                        let overlay_topmost = ctx.state.overlay_topmost.load(Ordering::Relaxed);
+                        let capture_recordable = ctx.state.capture_recordable.load(Ordering::Relaxed);
                         crate::tray_menu::TrayMenuSnapshot {
                             status_label,
                             status_accent_kind,
                             subtitle: sub_parts.join(" | "),
+                            hud_visible,
+                            overlay_topmost,
+                            capture_recordable,
                             study_locked,
                             game_lock,
                             tts_muted: muted,
@@ -2950,6 +3037,26 @@ unsafe extern "system" fn hud_wnd_proc(
             render_hwnd_now(hwnd);
             0
         }
+        WM_APP_CAPTURE_HIDE => {
+            let hide = wparam != 0;
+            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut WindowCtx;
+            if hide {
+                let _ = SetWindowDisplayAffinity(WIN_HWND(hwnd), WDA_EXCLUDEFROMCAPTURE);
+                ShowWindow(hwnd, SW_HIDE);
+            } else if !ptr.is_null() {
+                let ctx = &*ptr;
+                let aff = if ctx.state.capture_recordable.load(Ordering::Relaxed) {
+                    WDA_NONE
+                } else {
+                    WDA_EXCLUDEFROMCAPTURE
+                };
+                let _ = SetWindowDisplayAffinity(WIN_HWND(hwnd), aff);
+                if ctx.state.visible.load(Ordering::Relaxed) {
+                    ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                }
+            }
+            0
+        }
         WM_CLIPBOARDUPDATE => {
             PostMessageW(std::ptr::null_mut(), WM_APP_CLIPBOARD_PING, 0, 0);
             0
@@ -3054,7 +3161,7 @@ pub fn create_numbered_overlay(state: Arc<HudState>) -> Result<HWND> {
             bail!("Failed to create numbered overlay window");
         }
 
-        let _ = SetWindowDisplayAffinity(WIN_HWND(hwnd), WDA_EXCLUDEFROMCAPTURE);
+        let _ = SetWindowDisplayAffinity(WIN_HWND(hwnd), WDA_NONE);
         SetLayeredWindowAttributes(hwnd, 0x00FF_00FF, 0, LWA_COLORKEY);
         ShowWindow(hwnd, SW_HIDE);
         Ok(hwnd)
@@ -3066,11 +3173,25 @@ pub fn set_capture_hide(hwnd_raw: isize, state: &HudState, hide: bool) {
         return;
     }
     unsafe {
+        let mut res = 0usize;
+        let sent = SendMessageTimeoutW(
+            WIN_HWND(hwnd_raw as *mut c_void),
+            WM_APP_CAPTURE_HIDE,
+            WIN_WPARAM(if hide { 1 } else { 0 }),
+            WIN_LPARAM(0),
+            SMTO_ABORTIFHUNG,
+            150,
+            Some(&mut res),
+        );
+        if sent.0 == 0 {
+            if hide {
+                ShowWindowAsync(hwnd_raw as HWND, SW_HIDE);
+            } else if state.visible.load(Ordering::Relaxed) {
+                ShowWindowAsync(hwnd_raw as HWND, SW_SHOWNOACTIVATE);
+            }
+        }
         if hide {
-            ShowWindowAsync(hwnd_raw as HWND, SW_HIDE);
             std::thread::sleep(std::time::Duration::from_millis(35));
-        } else if state.visible.load(Ordering::Relaxed) {
-            ShowWindowAsync(hwnd_raw as HWND, SW_SHOWNOACTIVATE);
         }
     }
 }
