@@ -6,10 +6,10 @@ use windows::Win32::Networking::WinHttp::{
     WinHttpAddRequestHeaders, WinHttpCloseHandle, WinHttpConnect, WinHttpCrackUrl,
     WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable, WinHttpQueryHeaders,
     WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetOption,
-    URL_COMPONENTS, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ADDREQ_FLAG_ADD,
-    WINHTTP_ADDREQ_FLAG_REPLACE, WINHTTP_DISABLE_COOKIES, WINHTTP_FLAG_REFRESH,
-    WINHTTP_FLAG_SECURE, WINHTTP_OPTION_DISABLE_FEATURE, WINHTTP_QUERY_FLAG_NUMBER,
-    WINHTTP_QUERY_STATUS_CODE,
+    WinHttpSetTimeouts, URL_COMPONENTS, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+    WINHTTP_ADDREQ_FLAG_ADD, WINHTTP_ADDREQ_FLAG_REPLACE, WINHTTP_DISABLE_COOKIES,
+    WINHTTP_FLAG_REFRESH, WINHTTP_FLAG_SECURE, WINHTTP_OPTION_DISABLE_FEATURE,
+    WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
 };
 
 #[derive(Debug, Clone)]
@@ -142,45 +142,55 @@ pub fn search_ephemeral(query: &str, searxng_base: Option<&str>) -> Result<Priva
         }
     }
 
-    // 2. Multi-provider zero-history fallback chain in volatile RAM
-    let mut hits = Vec::new();
+    // 2. Parallel Multi-Provider Zero-History Fallback Chain (capped at 2.5s per request)
+    let mut hits: Vec<SearchHit> = Vec::new();
+    let mut seen_urls: BTreeSet<String> = BTreeSet::new();
     let mut corpus = String::new();
-    let mut source_tags = Vec::new();
+    let mut source_tags: Vec<&'static str> = Vec::new();
 
-    if let Ok((wiki_title, wiki_url, wiki_extract)) = fetch_wikipedia_summary(q)
-        .or_else(|_| fetch_wikipedia_opensearch(q))
-    {
-        if !wiki_extract.is_empty() {
+    let (wiki_res, wiki_search_res, ddg_ia_res, ddg_lite_res, ddg_html_res, se_res, brave_res) =
+        std::thread::scope(|s| {
+            let h_wiki = s.spawn(|| {
+                fetch_wikipedia_summary(q).or_else(|_| fetch_wikipedia_opensearch(q))
+            });
+            let h_wiki_search = s.spawn(|| fetch_wikipedia_search_api(q));
+            let h_ddg_ia = s.spawn(|| fetch_ddg_instant_answer(q));
+            let h_ddg_lite = s.spawn(|| fetch_ddg_lite(q));
+            let h_ddg_html = s.spawn(|| {
+                let u = format!("https://html.duckduckgo.com/html/?q={}", url_encode(q));
+                winhttp_get_text(&u).map(|html| parse_duckduckgo_html(&html))
+            });
+            let h_se = s.spawn(|| fetch_stackexchange(q));
+            let h_brave = s.spawn(|| fetch_brave_html_fallback(q));
+            (
+                h_wiki.join().ok().and_then(|r| r.ok()),
+                h_wiki_search.join().ok().and_then(|r| r.ok()),
+                h_ddg_ia.join().ok().and_then(|r| r.ok()),
+                h_ddg_lite.join().ok().and_then(|r| r.ok()),
+                h_ddg_html.join().ok().and_then(|r| r.ok()),
+                h_se.join().ok().and_then(|r| r.ok()),
+                h_brave.join().ok().and_then(|r| r.ok()),
+            )
+        });
+
+    if let Some((wiki_title, wiki_url, wiki_extract)) = wiki_res {
+        if !wiki_extract.is_empty() && seen_urls.insert(wiki_url.clone()) {
             corpus.push_str(&wiki_extract);
-            corpus.push(' ');
+            corpus.push_str(". ");
             hits.push(SearchHit {
                 title: format!("Wikipedia: {}", wiki_title),
                 url: wiki_url,
-                snippet: wiki_extract.chars().take(360).collect(),
+                snippet: wiki_extract,
             });
             source_tags.push("Wikipedia");
         }
     }
-
-    if let Ok((ddg_title, ddg_url, ddg_abs)) = fetch_ddg_instant_answer(q) {
-        if !ddg_abs.is_empty() {
-            corpus.push_str(&ddg_abs);
-            corpus.push(' ');
-            hits.push(SearchHit {
-                title: ddg_title,
-                url: ddg_url,
-                snippet: ddg_abs.chars().take(360).collect(),
-            });
-            source_tags.push("DuckDuckGo IA");
+    if let Some(ws_hits) = wiki_search_res {
+        if !ws_hits.is_empty() && !source_tags.contains(&"Wikipedia") {
+            source_tags.push("Wikipedia Search");
         }
-    }
-
-    let ddg_url = format!("https://html.duckduckgo.com/html/?q={}", url_encode(q));
-    if let Ok(html) = winhttp_get_text(&ddg_url) {
-        let parsed = parse_duckduckgo_html(&html);
-        if !parsed.is_empty() {
-            source_tags.push("DuckDuckGo HTML");
-            for h in parsed.into_iter().take(6) {
+        for h in ws_hits {
+            if seen_urls.insert(h.url.clone()) {
                 if !h.snippet.is_empty() {
                     corpus.push_str(&h.snippet);
                     corpus.push_str(". ");
@@ -189,53 +199,105 @@ pub fn search_ephemeral(query: &str, searxng_base: Option<&str>) -> Result<Priva
             }
         }
     }
-
-    // Technical / STEM academic API fallback (StackExchange & PubChem)
-    if hits.len() < 2 {
-        if let Ok(se_hits) = fetch_stackexchange(q) {
+    if let Some((ddg_title, ddg_url, ddg_abs)) = ddg_ia_res {
+        if !ddg_abs.is_empty() {
+            corpus.push_str(&ddg_abs);
+            corpus.push_str(". ");
+            if ddg_url.is_empty() || seen_urls.insert(ddg_url.clone()) {
+                hits.push(SearchHit {
+                    title: ddg_title,
+                    url: ddg_url,
+                    snippet: ddg_abs,
+                });
+            }
+            source_tags.push("DuckDuckGo IA");
+        }
+    }
+    if let Some(lite_hits) = ddg_lite_res {
+        if !lite_hits.is_empty() {
+            source_tags.push("DuckDuckGo Lite");
+            for h in lite_hits.into_iter().take(6) {
+                if seen_urls.insert(h.url.clone()) {
+                    if !h.snippet.is_empty() {
+                        corpus.push_str(&h.snippet);
+                        corpus.push_str(". ");
+                    }
+                    hits.push(h);
+                }
+            }
+        }
+    }
+    if let Some(parsed) = ddg_html_res {
+        if !parsed.is_empty() {
+            source_tags.push("DuckDuckGo HTML");
+            for h in parsed.into_iter().take(6) {
+                if seen_urls.insert(h.url.clone()) {
+                    if !h.snippet.is_empty() {
+                        corpus.push_str(&h.snippet);
+                        corpus.push_str(". ");
+                    }
+                    hits.push(h);
+                }
+            }
+        }
+    }
+    if hits.len() < 4 {
+        if let Some(se_hits) = se_res {
             if !se_hits.is_empty() {
                 source_tags.push("StackExchange");
                 for h in se_hits {
-                    if !h.snippet.is_empty() {
-                        corpus.push_str(&h.snippet);
-                        corpus.push_str(". ");
+                    if seen_urls.insert(h.url.clone()) {
+                        if !h.snippet.is_empty() {
+                            corpus.push_str(&h.snippet);
+                            corpus.push_str(". ");
+                        }
+                        hits.push(h);
                     }
-                    hits.push(h);
                 }
             }
         }
     }
-    if hits.is_empty() {
-        if let Ok(brave_hits) = fetch_brave_html_fallback(q) {
+    if hits.len() < 3 {
+        if let Some(brave_hits) = brave_res {
             if !brave_hits.is_empty() {
-                source_tags.push("Brave HTML");
+                source_tags.push("Brave Web");
                 for h in brave_hits.into_iter().take(4) {
-                    if !h.snippet.is_empty() {
-                        corpus.push_str(&h.snippet);
-                        corpus.push_str(". ");
+                    if seen_urls.insert(h.url.clone()) {
+                        if !h.snippet.is_empty() {
+                            corpus.push_str(&h.snippet);
+                            corpus.push_str(". ");
+                        }
+                        hits.push(h);
                     }
-                    hits.push(h);
                 }
             }
         }
     }
 
-    // 3. Private Research Mode: fetch up to 2 authoritative non-wiki hits & summarize via Readability + TextRank
-    let mut fetched_pages = 0usize;
+    // 3. Parallel Readability Extraction on up to 2 authoritative non-wiki hits
     let urls_to_read: Vec<String> = hits
         .iter()
-        .filter(|h| !h.url.contains("wikipedia.org") && !h.url.is_empty())
+        .filter(|h| !h.url.contains("wikipedia.org") && h.url.starts_with("http"))
         .map(|h| h.url.clone())
         .take(2)
         .collect();
-    for fetch_url in urls_to_read {
-        if let Ok(page_html) = winhttp_get_text(&fetch_url) {
-            let clean_text = extract_readability_text(&page_html);
-            if clean_text.len() > 140 {
-                corpus.push(' ');
-                corpus.push_str(&clean_text);
-                fetched_pages += 1;
-            }
+    let mut fetched_pages = 0usize;
+    if !urls_to_read.is_empty() {
+        let extracted_pages: Vec<String> = std::thread::scope(|s| {
+            let handles: Vec<_> = urls_to_read
+                .iter()
+                .map(|u| s.spawn(move || winhttp_get_text(u).ok().map(|h| extract_readability_text(&h))))
+                .collect();
+            handles
+                .into_iter()
+                .filter_map(|h| h.join().ok().flatten())
+                .filter(|txt| txt.len() > 140)
+                .collect()
+        });
+        for clean_text in extracted_pages {
+            corpus.push(' ');
+            corpus.push_str(&clean_text);
+            fetched_pages += 1;
         }
     }
     if fetched_pages > 0 {
@@ -246,7 +308,7 @@ pub fn search_ephemeral(query: &str, searxng_base: Option<&str>) -> Result<Priva
         bail!("Private search returned no reachable results (check internet connectivity)");
     }
 
-    let key_points = extractive_summarize_textrank(&corpus, q, 5);
+    let key_points = extractive_summarize_bm25(&corpus, q, 5);
     let summary = if key_points.is_empty() {
         hits.iter()
             .filter(|h| !h.snippet.is_empty())
@@ -625,11 +687,125 @@ fn fetch_brave_html_fallback(query: &str) -> Result<Vec<SearchHit>> {
     Ok(hits)
 }
 
+fn fetch_wikipedia_search_api(query: &str) -> Result<Vec<SearchHit>> {
+    let clean = query
+        .trim_start_matches("what is ")
+        .trim_start_matches("who is ")
+        .trim_start_matches("explain ")
+        .trim();
+    if clean.is_empty() {
+        bail!("Empty Wikipedia query");
+    }
+    let url = format!(
+        "https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch={}&srlimit=3&utf8=1&format=json",
+        url_encode(clean)
+    );
+    let body = winhttp_get_text(&url)?;
+    let v: serde_json::Value = serde_json::from_str(&body)?;
+    let arr = v
+        .get("query")
+        .and_then(|q| q.get("search"))
+        .and_then(|s| s.as_array())
+        .context("No Wikipedia search list")?;
+    let mut hits = Vec::new();
+    for item in arr.iter().take(3) {
+        let title = item.get("title").and_then(|x| x.as_str()).unwrap_or("").trim();
+        let snip = strip_html_tags(item.get("snippet").and_then(|x| x.as_str()).unwrap_or(""));
+        if !title.is_empty() {
+            hits.push(SearchHit {
+                title: format!("Wikipedia: {}", title),
+                url: format!("https://en.wikipedia.org/wiki/{}", url_encode(&title.replace(' ', "_"))),
+                snippet: snip,
+            });
+        }
+    }
+    Ok(hits)
+}
+
+fn fetch_ddg_lite(query: &str) -> Result<Vec<SearchHit>> {
+    let url = format!("https://lite.duckduckgo.com/lite/?q={}", url_encode(query));
+    let html = winhttp_get_text(&url)?;
+    Ok(parse_duckduckgo_lite_html(&html))
+}
+
+pub fn parse_duckduckgo_lite_html(html: &str) -> Vec<SearchHit> {
+    let mut hits = Vec::new();
+    let mut cursor = 0;
+    while let Some(rel) = html[cursor..].find("result-link") {
+        let pos = cursor + rel;
+        let a_start = html[..pos].rfind("<a").unwrap_or(pos);
+        let Some(a_end_rel) = html[pos..].find("</a>") else { break; };
+        let a_tag = &html[a_start..pos + a_end_rel + 4];
+        let href = extract_attr(a_tag, "href")
+            .map(|h| decode_ddg_redirect(&decode_html_entities(&h)))
+            .unwrap_or_default();
+        let title = strip_html_tags(a_tag);
+
+        let window_end = (pos + a_end_rel + 1400).min(html.len());
+        let window = &html[pos + a_end_rel..window_end];
+        let snippet = if let Some(sp) = window.find("result-snippet") {
+            if let Some(gt) = window[sp..].find('>') {
+                let after = &window[sp + gt + 1..];
+                let end = after.find("</td>").or_else(|| after.find("</tr>")).unwrap_or(after.len().min(480));
+                strip_html_tags(&after[..end])
+            } else {
+                String::new()
+            }
+        } else {
+            String::new()
+        };
+
+        if !href.is_empty() && !title.is_empty() && href.starts_with("http") {
+            hits.push(SearchHit {
+                title,
+                url: strip_tracking_params(&href),
+                snippet,
+            });
+        }
+        cursor = pos + a_end_rel + 4;
+        if hits.len() >= 8 {
+            break;
+        }
+    }
+    hits
+}
+
+pub fn extract_domain(url: &str) -> String {
+    if let Some(rest) = url.split("://").nth(1) {
+        let host = rest.split('/').next().unwrap_or(rest).trim();
+        return host.trim_start_matches("www.").to_string();
+    }
+    "web".into()
+}
+
+pub fn format_source_card_line(hit: &SearchHit) -> String {
+    let dom = extract_domain(&hit.url);
+    if hit.url.is_empty() {
+        format!("[{}] {}", dom, hit.title)
+    } else {
+        format!("[{}] {} | {}", dom, hit.title, hit.url)
+    }
+}
+
+pub fn looks_like_antibot_page(text: &str) -> bool {
+    let low = text.to_lowercase();
+    low.contains("cf-browser-verification")
+        || low.contains("enable javascript and cookies to continue")
+        || low.contains("checking your browser before accessing")
+        || low.contains("g-recaptcha")
+        || low.contains("verify you are human")
+        || (low.contains("unusual traffic") && low.contains("captcha"))
+}
+
 // ---------------- Ephemeral WinHTTP Client (Zero Cookies, Zero Cache, No Referer) ----------------
 
 fn winhttp_get_text(url: &str) -> Result<String> {
     let bytes = winhttp_get_bytes(url, 768 * 1024)?;
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
+    let txt = String::from_utf8_lossy(&bytes).into_owned();
+    if looks_like_antibot_page(&txt) {
+        bail!("Anti-bot challenge detected from host; skipping cleanly");
+    }
+    Ok(txt)
 }
 
 fn winhttp_get_bytes(url: &str, max_bytes: usize) -> Result<Vec<u8>> {
@@ -656,7 +832,7 @@ fn winhttp_get_bytes(url: &str, max_bytes: usize) -> Result<Vec<u8>> {
             vec![b'/' as u16, 0]
         };
 
-        let ua: Vec<u16> = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) FRIDAY-Local/1.0"
+        let ua: Vec<u16> = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0"
             .encode_utf16()
             .chain(std::iter::once(0))
             .collect();
@@ -670,6 +846,7 @@ fn winhttp_get_bytes(url: &str, max_bytes: usize) -> Result<Vec<u8>> {
         if session.is_null() {
             bail!("WinHttpOpen failed");
         }
+        let _ = WinHttpSetTimeouts(session, 2000, 2500, 2500, 2500);
 
         let conn = WinHttpConnect(session, PCWSTR(host.as_ptr()), comps.nPort, 0);
         if conn.is_null() {
@@ -697,14 +874,26 @@ fn winhttp_get_bytes(url: &str, max_bytes: usize) -> Result<Vec<u8>> {
             let _ = WinHttpCloseHandle(session);
             bail!("WinHttpOpenRequest failed");
         }
+        let _ = WinHttpSetTimeouts(req, 2000, 2500, 2500, 2500);
 
         // Disable cookies completely in RAM and prevent cookie persistence
         let disable_cookies = WINHTTP_DISABLE_COOKIES.to_ne_bytes();
         let _ = WinHttpSetOption(Some(req), WINHTTP_OPTION_DISABLE_FEATURE, Some(&disable_cookies));
 
-        let hdrs: Vec<u16> = "Accept: text/html,application/json;q=0.9\r\nDNT: 1\r\nSec-GPC: 1\r\nCache-Control: no-store\r\n"
-            .encode_utf16()
-            .collect();
+        // Enable WinHTTP automatic gzip/deflate decompression (WINHTTP_OPTION_DECOMPRESSED = 118, ALL = 3)
+        let decomp_all: u32 = 3;
+        let decomp_ok = WinHttpSetOption(Some(req), 118, Some(&decomp_all.to_ne_bytes())).is_ok();
+        let enc_hdr = if decomp_ok {
+            "Accept-Encoding: gzip, deflate\r\n"
+        } else {
+            "Accept-Encoding: identity\r\n"
+        };
+
+        let hdr_str = format!(
+            "Accept: text/html,application/json;q=0.9,*/*;q=0.8\r\nAccept-Language: en-US,en;q=0.9\r\n{}DNT: 1\r\nSec-GPC: 1\r\nCache-Control: no-store\r\n",
+            enc_hdr
+        );
+        let hdrs: Vec<u16> = hdr_str.encode_utf16().collect();
         let _ = WinHttpAddRequestHeaders(req, &hdrs, WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE);
 
         let send_res = WinHttpSendRequest(req, None, None, 0, 0, 0)
@@ -1061,6 +1250,86 @@ pub fn extractive_summarize_textrank(text: &str, query: &str, top_k: usize) -> V
     chosen_indices.into_iter().map(|i| sentences[i].clone()).collect()
 }
 
+/// Upgraded BM25 + Exact-Phrase Boost sentence ranker (preserves complete sentences without truncation).
+pub fn extractive_summarize_bm25(text: &str, query: &str, top_k: usize) -> Vec<String> {
+    let raw_sents = split_sentences(text);
+    let mut seen_norm = BTreeSet::new();
+    let mut sentences = Vec::new();
+    for s in raw_sents {
+        let wc = s.split_whitespace().count();
+        if wc >= 5 && s.len() <= 520 {
+            let key = s.to_lowercase();
+            if seen_norm.insert(key) {
+                sentences.push(s);
+            }
+        }
+        if sentences.len() >= 60 {
+            break;
+        }
+    }
+    if sentences.is_empty() {
+        return Vec::new();
+    }
+    if sentences.len() <= top_k {
+        return sentences;
+    }
+
+    let q_terms = norm_tokens(query);
+    if q_terms.is_empty() {
+        return sentences.into_iter().take(top_k).collect();
+    }
+    let clean_phrase = q_terms.join(" ");
+    let sent_tokens: Vec<Vec<String>> = sentences.iter().map(|s| norm_tokens(s)).collect();
+    let avg_dl = (sent_tokens.iter().map(|t| t.len()).sum::<usize>() as f64
+        / sent_tokens.len() as f64)
+        .max(1.0);
+    let n_docs = sentences.len() as f64;
+
+    let mut df: HashMap<String, usize> = HashMap::new();
+    for toks in &sent_tokens {
+        let uniq: BTreeSet<&String> = toks.iter().collect();
+        for t in uniq {
+            *df.entry(t.clone()).or_default() += 1;
+        }
+    }
+
+    let k1 = 1.5;
+    let b = 0.75;
+    let mut scored: Vec<(usize, f64)> = sent_tokens
+        .iter()
+        .enumerate()
+        .map(|(idx, toks)| {
+            let dl = toks.len() as f64;
+            let mut tf_map: HashMap<&str, usize> = HashMap::new();
+            for t in toks {
+                *tf_map.entry(t.as_str()).or_default() += 1;
+            }
+            let mut bm25 = 0.0;
+            for qt in &q_terms {
+                let tf = *tf_map.get(qt.as_str()).unwrap_or(&0) as f64;
+                if tf > 0.0 {
+                    let df_v = *df.get(qt).unwrap_or(&0) as f64;
+                    let idf = ((n_docs - df_v + 0.5) / (df_v + 0.5) + 1.0).ln().max(0.1);
+                    bm25 += idf * (tf * (k1 + 1.0)) / (tf + k1 * (1.0 - b + b * (dl / avg_dl)));
+                }
+            }
+            let sent_low = sentences[idx].to_lowercase();
+            let phrase_boost = if clean_phrase.len() >= 5 && sent_low.contains(&clean_phrase) {
+                3.2
+            } else {
+                0.0
+            };
+            let pos_boost = 0.25 * (1.0 - idx as f64 / n_docs);
+            (idx, bm25 + phrase_boost + pos_boost)
+        })
+        .collect();
+
+    scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    let mut chosen: Vec<usize> = scored.into_iter().take(top_k).map(|(i, _)| i).collect();
+    chosen.sort_unstable();
+    chosen.into_iter().map(|i| sentences[i].clone()).collect()
+}
+
 fn split_sentences(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
@@ -1181,5 +1450,23 @@ mod tests {
         assert_eq!(h, "Entropy");
         assert_eq!(u, "https://en.wikipedia.org/wiki/Entropy");
         assert!(a.contains("disorder"));
+    }
+
+    #[test]
+    fn test_ddg_lite_antibot_bm25_and_domain_cards() {
+        let lite_html = r#"<tr><td><a rel="nofollow" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fdoc.rust-lang.org%2Fbook%2Fch04-00-understanding-ownership.html" class='result-link'>Understanding Ownership - The Rust Book</a></td></tr><tr><td class='result-snippet'>Ownership is Rust's most unique feature enabling memory safety guarantees without garbage collection.</td></tr>"#;
+        let parsed = parse_duckduckgo_lite_html(lite_html);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(extract_domain(&parsed[0].url), "doc.rust-lang.org");
+        assert!(format_source_card_line(&parsed[0]).starts_with("[doc.rust-lang.org]"));
+
+        assert!(looks_like_antibot_page("Please verify you are human via g-recaptcha"));
+        assert!(!looks_like_antibot_page("Ownership is Rust's core memory safety guarantee."));
+
+        let corpus = "Garbage collection pauses execution unpredictably. Quantum tunneling describes wave propagation through barriers. Rust memory safety eliminates data races and dangling pointers using compile-time ownership checks. Random cooking recipe for pasta sauce.";
+        let top = extractive_summarize_bm25(corpus, "rust memory safety", 1);
+        assert_eq!(top.len(), 1);
+        assert!(top[0].contains("Rust memory safety"), "got: {:?}", top);
+        assert!(top[0].ends_with('.'));
     }
 }

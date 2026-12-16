@@ -6,7 +6,9 @@ use crate::coach::ZstdKnowledgeVault;
 use crate::media_fetch::{self, FetchedMediaImage};
 use crate::ooxml_zip::ZipBuilder;
 use crate::paths::AppPaths;
+use crate::plugins::{self, DeckPluginDirectives};
 use crate::private_search;
+use crate::themes::{self, ThemePalette};
 
 const BANNED_BOILERPLATE: &[&str] = &[
     "formal laws, mechanisms, and key definitions governing",
@@ -155,6 +157,40 @@ pub fn clean_topic_prompt(raw: &str) -> String {
         .replace("--informal", "")
         .trim()
         .to_string();
+
+    // Strip --theme <name> or --theme=<name> flags from display title
+    if let Some(tflag) = themes::extract_explicit_theme_flag(&s) {
+        s = s
+            .replace(&format!("--theme={}", tflag), "")
+            .replace(&format!("--theme {}", tflag), "")
+            .replace(&format!("--theme=\"{}\"", tflag), "")
+            .replace(&format!("--theme \"{}\"", tflag), "");
+    }
+    // Strip leading creation verb prefixes if caller passed a full natural command directly
+    let sl_cmd = s.to_lowercase();
+    for cmd_pref in [
+        "make a deck on ", "make a deck about ", "create a deck on ", "create a deck about ",
+        "create deck on ", "make a presentation on ", "make a presentation about ",
+        "create a presentation on ", "create a presentation about ", "create presentation on ",
+        "create a formatted word doc about ", "create a formatted word doc on ",
+        "create a word doc about ", "create a word doc on ", "create a spreadsheet on ",
+        "create a pdf on ", "create a pdf about ", "make slides on ", "create slides on ",
+    ] {
+        if sl_cmd.starts_with(cmd_pref) {
+            s = s[cmd_pref.len()..].trim().to_string();
+            break;
+        }
+    }
+
+    // Strip plugin composition suffix ("using svg-mask-morph + ...") cleanly from title
+    let sl = s.to_lowercase();
+    for sep in [" using ", " with plugin ", " with skills "] {
+        if let Some(idx) = sl.find(sep) {
+            s = s[..idx].trim().to_string();
+            break;
+        }
+    }
+    s = s.trim().to_string();
     let low = s.to_lowercase();
     for art in ["the ", "a ", "an "] {
         if low.starts_with(art) && s.len() > art.len() + 2 {
@@ -603,6 +639,96 @@ fn try_synthesize_computed_topic(topic: &str, title: &str) -> Option<ComputedSyn
         });
     }
 
+    // 3. Quantum Mechanics / Atomic Structure ("quantum mechanics", "wave-particle", "de broglie")
+    if low.contains("quantum")
+        || low.contains("schrodinger")
+        || low.contains("heisenberg")
+        || low.contains("de broglie")
+    {
+        let mut q_rows = Vec::new();
+        for n in 1..=5 {
+            let nf = n as f64;
+            let row_idx = n + 1;
+            let n2 = nf * nf;
+            let e_n = -13.6 / n2;
+            let r_n = 0.529 * n2;
+            let max_e = 2.0 * n2;
+            q_rows.push(vec![
+                TableCell::Number(nf),
+                TableCell::Formula { expr: format!("POWER(A{},2)", row_idx), cached: n2 },
+                TableCell::Formula { expr: format!("-13.6/B{}", row_idx), cached: e_n },
+                TableCell::Formula { expr: format!("0.529*B{}", row_idx), cached: r_n },
+                TableCell::Formula { expr: format!("2*B{}", row_idx), cached: max_e },
+            ]);
+        }
+
+        let bohr_table = TableSpec {
+            caption: "Quantized Hydrogen Energy Levels Eₙ = −13.6/n² eV & Bohr Radii rₙ = 0.529 n² Å".into(),
+            headers: vec![
+                "Shell n".into(),
+                "n²".into(),
+                "Eₙ (eV)".into(),
+                "Radius rₙ (Å)".into(),
+                "Max e⁻ (2n²)".into(),
+            ],
+            rows: q_rows,
+            number_formats: vec![CellFmt::Int, CellFmt::Int, CellFmt::Dec4, CellFmt::Dec4, CellFmt::Int],
+        };
+
+        let q_sections = vec![
+            ResearchSection {
+                heading: "1. Wave-Particle Duality & Planck Quantization".into(),
+                paragraphs: vec![
+                    "Energy exchanges between electromagnetic radiation and matter occur in discrete quanta (photons) of energy E = hν = hc/λ, where Planck's constant h = 6.626 × 10⁻³⁴ J·s and hc ≈ 1240 eV·nm. Louis de Broglie extended wave-particle duality to matter particles via λ = h/p = h/(mv).".into(),
+                ],
+                bullets: vec![
+                    "Photoelectric Equation (Einstein): K_max = hν − Φ₀, where Φ₀ = hν₀ is the metal work function.".into(),
+                    "de Broglie Wavelength of accelerated electron (V volts): λ ≈ 12.27 / √V Å.".into(),
+                    "Photon Momentum & Pressure: p = E/c = h/λ; complete absorption pressure = I/c, perfect reflection = 2I/c.".into(),
+                ],
+                callout: Some(("Key Quantization Constant".into(), "ħ = h / (2π) ≈ 1.0546 × 10⁻³⁴ J·s; hc ≈ 1242 eV·nm speeds up NEET/JEE photon energy calculations without unit errors.".into())),
+            },
+            ResearchSection {
+                heading: "2. Heisenberg Uncertainty Principle & Quantum Limits".into(),
+                paragraphs: vec![
+                    "Canonically conjugate observables such as position (x) and linear momentum (p_x) cannot simultaneously possess arbitrarily sharp values in any quantum state. Measuring position with precision Δx induces momentum spread Δp_x satisfying Δx · Δp_x ≥ ħ / 2.".into(),
+                ],
+                bullets: vec![
+                    "Position-Momentum Bound: Δx · mΔv ≥ h / (4π). For macroscopic cricket balls, h/m makes wave effects negligible (~10⁻³⁴ m).".into(),
+                    "Time-Energy Relation: ΔE · Δt ≥ ħ / 2 governs spectral line natural broadening and virtual-state lifetimes.".into(),
+                    "Zero-Point Confinement: Confining an electron inside an atomic nucleus (~10⁻¹⁴ m) yields relativistic kinetic energy (~MeV), ruling out electrons inside nuclei.".into(),
+                ],
+                callout: None,
+            },
+            ResearchSection {
+                heading: "3. Schrödinger Wave Equation & Atomic Orbitals".into(),
+                paragraphs: vec![
+                    "Erwin Schrödinger modeled bound quantum systems using the stationary wave equation Ĥψ = Eψ, where |ψ(r)|² denotes Born probability density per unit volume. Spherical symmetry produces four quantum numbers: principal (n), azimuthal (l = 0..n−1), magnetic (m_l = −l..+l), and spin (m_s = ±½).".into(),
+                ],
+                bullets: vec![
+                    "Radial Nodes = n − l − 1; Angular Nodes = l; Total Nodes = n − 1.".into(),
+                    "1D Infinite Potential Well of width L: Eₙ = n²h² / (8mL²), orthogonal standing eigenstates ψₙ(x) = √(2/L) sin(nπx/L).".into(),
+                    "Hydrogen Ionization Energy from ground state n = 1 to n = ∞ equals +13.6 eV; Balmer Hα transition (n=3→2) emits 656.3 nm.".into(),
+                ],
+                callout: Some(("Worked Quantum Numerical".into(), "Find the de Broglie wavelength of an electron accelerated through 100 V: λ = 12.27 / √100 = 1.227 Å (0.1227 nm), matching crystal lattice spacing for Davisson-Germer diffraction.".into())),
+            },
+        ];
+
+        return Some(ComputedSynthesis {
+            overview: format!(
+                "{} covers wave-particle duality (E = hν, λ = h/p), Heisenberg uncertainty (Δx·Δp ≥ ħ/2), Schrödinger eigenstates Ĥψ = Eψ, and quantized atomic energy levels.",
+                title
+            ),
+            sections: q_sections,
+            tables: vec![bohr_table],
+            charts: Vec::new(),
+            references: vec![
+                "NCERT Physics Part II — Dual Nature of Radiation & Matter / Atoms".into(),
+                "Griffiths, D. J. — Introduction to Quantum Mechanics (Stationary States & Uncertainty)".into(),
+            ],
+        });
+    }
+
     None
 }
 
@@ -628,89 +754,105 @@ fn shorten_sentences(text: &str, max_sentences: usize) -> String {
 struct DocStyle {
     margin_tb_twips: u32,
     margin_lr_twips: u32,
-    body_font: &'static str,
-    head_font: &'static str,
+    body_font: String,
+    head_font: String,
     body_sz_hp: u32,  // half-points (11.5pt = 23)
     title_sz_hp: u32, // half-points (18pt = 36)
     h1_sz_hp: u32,    // half-points (14pt = 28)
     h2_sz_hp: u32,    // half-points (12.5pt = 25)
-    body_color: &'static str,
-    accent_color: &'static str,
+    body_color: String,
+    accent_color: String,
+    accent_alt: String,
+    hero_bg: String,
+    hero_fg: String,
+    surface_tint: String,
     line_240: u32, // 240 = 1.0x, 276 = 1.15x, 300 = 1.25x, 360 = 1.5x
     para_after_twips: u32,
-    tbl_hdr_bg: &'static str,
-    tbl_hdr_fg: &'static str,
-    tbl_zebra_bg: &'static str,
-    tbl_border_hex: &'static str,
+    tbl_hdr_bg: String,
+    tbl_hdr_fg: String,
+    tbl_zebra_bg: String,
+    tbl_border_hex: String,
     booktabs_only: bool,
-    callout_bg: &'static str,
-    callout_bar: &'static str,
+    callout_bg: String,
+    callout_bar: String,
 }
 
-fn style_for(ctx: DocContext, compact_table_doc: bool) -> DocStyle {
+fn style_from_theme(ctx: DocContext, compact_table_doc: bool, theme: &ThemePalette) -> DocStyle {
     match ctx {
         DocContext::Academic => DocStyle {
-            margin_tb_twips: 1440, // 1.0 in
+            margin_tb_twips: 1440,
             margin_lr_twips: 1440,
-            body_font: "Times New Roman",
-            head_font: "Georgia",
-            body_sz_hp: 23,  // 11.5 pt
-            title_sz_hp: 36, // 18 pt
-            h1_sz_hp: 28,    // 14 pt
-            h2_sz_hp: 25,    // 12.5 pt
-            body_color: "1A1A1A",
-            accent_color: "0F2942",
-            line_240: if compact_table_doc { 276 } else { 360 }, // 1.15x compact vs 1.5x standard
-            para_after_twips: 120, // 6 pt
-            tbl_hdr_bg: "F1F5F9",
-            tbl_hdr_fg: "0F2942",
-            tbl_zebra_bg: "FFFFFF",
-            tbl_border_hex: "334155",
+            body_font: theme.doc_body_font.clone(),
+            head_font: theme.doc_head_font.clone(),
+            body_sz_hp: 23,
+            title_sz_hp: 38,
+            h1_sz_hp: 28,
+            h2_sz_hp: 25,
+            body_color: theme.text_primary.clone(),
+            accent_color: theme.accent.clone(),
+            accent_alt: theme.accent_alt.clone(),
+            hero_bg: theme.hero_bg.clone(),
+            hero_fg: theme.text_on_hero.clone(),
+            surface_tint: theme.surface_tint.clone(),
+            line_240: if compact_table_doc { 276 } else { 360 },
+            para_after_twips: 120,
+            tbl_hdr_bg: theme.tbl_hdr_bg.clone(),
+            tbl_hdr_fg: theme.tbl_hdr_fg.clone(),
+            tbl_zebra_bg: theme.tbl_zebra_bg.clone(),
+            tbl_border_hex: theme.tbl_border.clone(),
             booktabs_only: true,
-            callout_bg: "F8FAFC",
-            callout_bar: "1E3A8A",
+            callout_bg: theme.callout_bg.clone(),
+            callout_bar: theme.callout_bar.clone(),
         },
         DocContext::Formal => DocStyle {
-            margin_tb_twips: 1440, // 1.0 in
-            margin_lr_twips: 1224, // 0.85 in
-            body_font: "Calibri",
-            head_font: "Segoe UI",
-            body_sz_hp: 22,  // 11 pt
-            title_sz_hp: 44, // 22 pt
-            h1_sz_hp: 28,    // 14 pt
-            h2_sz_hp: 24,    // 12 pt
-            body_color: "1F2937",
-            accent_color: "0B3954",
-            line_240: 276, // 1.15x
-            para_after_twips: 140, // 7 pt
-            tbl_hdr_bg: "0B3954",
-            tbl_hdr_fg: "FFFFFF",
-            tbl_zebra_bg: "F8FAFC",
-            tbl_border_hex: "CBD5E1",
+            margin_tb_twips: 1440,
+            margin_lr_twips: 1224,
+            body_font: theme.doc_body_font.clone(),
+            head_font: theme.doc_head_font.clone(),
+            body_sz_hp: 22,
+            title_sz_hp: 44,
+            h1_sz_hp: 28,
+            h2_sz_hp: 24,
+            body_color: theme.text_primary.clone(),
+            accent_color: theme.accent.clone(),
+            accent_alt: theme.accent_alt.clone(),
+            hero_bg: theme.hero_bg.clone(),
+            hero_fg: theme.text_on_hero.clone(),
+            surface_tint: theme.surface_tint.clone(),
+            line_240: 276,
+            para_after_twips: 140,
+            tbl_hdr_bg: theme.tbl_hdr_bg.clone(),
+            tbl_hdr_fg: theme.tbl_hdr_fg.clone(),
+            tbl_zebra_bg: theme.tbl_zebra_bg.clone(),
+            tbl_border_hex: theme.tbl_border.clone(),
             booktabs_only: false,
-            callout_bg: "F1F5F9",
-            callout_bar: "0B3954",
+            callout_bg: theme.callout_bg.clone(),
+            callout_bar: theme.callout_bar.clone(),
         },
         DocContext::Informal => DocStyle {
-            margin_tb_twips: 1152, // 0.8 in
+            margin_tb_twips: 1152,
             margin_lr_twips: 1152,
-            body_font: "Segoe UI",
-            head_font: "Segoe UI",
-            body_sz_hp: 22,  // 11 pt
-            title_sz_hp: 48, // 24 pt
-            h1_sz_hp: 30,    // 15 pt
-            h2_sz_hp: 25,    // 12.5 pt
-            body_color: "262626",
-            accent_color: "2563EB",
-            line_240: 300, // 1.25x
-            para_after_twips: 160, // 8 pt
-            tbl_hdr_bg: "EFF6FF",
-            tbl_hdr_fg: "1E40AF",
-            tbl_zebra_bg: "F8FAFC",
-            tbl_border_hex: "E2E8F0",
+            body_font: theme.doc_body_font.clone(),
+            head_font: theme.doc_head_font.clone(),
+            body_sz_hp: 22,
+            title_sz_hp: 48,
+            h1_sz_hp: 30,
+            h2_sz_hp: 25,
+            body_color: theme.text_primary.clone(),
+            accent_color: theme.accent.clone(),
+            accent_alt: theme.accent_alt.clone(),
+            hero_bg: theme.hero_bg.clone(),
+            hero_fg: theme.text_on_hero.clone(),
+            surface_tint: theme.surface_tint.clone(),
+            line_240: 300,
+            para_after_twips: 160,
+            tbl_hdr_bg: theme.tbl_hdr_bg.clone(),
+            tbl_hdr_fg: theme.tbl_hdr_fg.clone(),
+            tbl_zebra_bg: theme.tbl_zebra_bg.clone(),
+            tbl_border_hex: theme.tbl_border.clone(),
             booktabs_only: false,
-            callout_bg: "EFF6FF",
-            callout_bar: "2563EB",
+            callout_bg: theme.callout_bg.clone(),
+            callout_bar: theme.callout_bar.clone(),
         },
     }
 }
@@ -723,11 +865,17 @@ fn xml_esc(s: &str) -> String {
         .replace('\'', "&apos;")
 }
 
-// ---------------- Native OOXML .docx Builder ----------------
+// ---------------- Native OOXML .docx Builder (Rich Theme Strips, 2-Col Snapshots, Callouts) ----------------
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn build_docx_bytes(brief: &ResearchBrief) -> Result<Vec<u8>> {
+    let theme = themes::select_theme(brief.context, &brief.title, None);
+    build_docx_bytes_themed(brief, &theme)
+}
+
+pub fn build_docx_bytes_themed(brief: &ResearchBrief, theme: &ThemePalette) -> Result<Vec<u8>> {
     validate_brief_content(brief)?;
-    let st = style_for(brief.context, !brief.tables.is_empty());
+    let st = style_from_theme(brief.context, !brief.tables.is_empty(), theme);
     let mut zip = ZipBuilder::new();
 
     zip.add_text(
@@ -827,24 +975,54 @@ pub fn build_docx_bytes(brief: &ResearchBrief) -> Result<Vec<u8>> {
     );
 
     let mut body = String::new();
-    // Title
+    // Rich Theme Title Banner Strip (full-width hero band + accent bar — never bland plain text!)
     body.push_str(&format!(
-        r#"<w:p><w:pPr><w:spacing w:after="60"/></w:pPr><w:r><w:rPr><w:rFonts w:ascii="{hf}" w:hAnsi="{hf}"/><w:b/><w:color w:val="{ac}"/><w:sz w:val="{ts}"/></w:rPr><w:t>{t}</w:t></w:r></w:p>"#,
+        r#"<w:tbl><w:tblPr><w:tblW w:w="9360" w:type="dxa"/><w:tblBorders><w:top w:val="none"/><w:left w:val="single" w:sz="36" w:space="0" w:color="{ac}"/><w:right w:val="none"/><w:bottom w:val="single" w:sz="18" w:space="0" w:color="{ac}"/></w:tblBorders><w:tblCellMar><w:top w:w="180" w:type="dxa"/><w:bottom w:w="160" w:type="dxa"/><w:left w:w="220" w:type="dxa"/><w:right w:w="200" w:type="dxa"/></w:tblCellMar></w:tblPr><w:tr><w:tc><w:tcPr><w:shd w:val="clear" w:color="auto" w:fill="{hbg}"/></w:tcPr><w:p><w:pPr><w:spacing w:after="50"/></w:pPr><w:r><w:rPr><w:rFonts w:ascii="{hf}" w:hAnsi="{hf}"/><w:b/><w:color w:val="{hfg}"/><w:sz w:val="{ts}"/></w:rPr><w:t>{t}</w:t></w:r></w:p><w:p><w:pPr><w:spacing w:after="10"/></w:pPr><w:r><w:rPr><w:rFonts w:ascii="{bf}" w:hAnsi="{bf}"/><w:color w:val="{hfg}"/><w:sz w:val="19"/></w:rPr><w:t>{sub}  •  Theme: {tn}</w:t></w:r></w:p></w:tc></w:tr></w:tbl><w:p><w:pPr><w:spacing w:after="100"/></w:pPr></w:p>"#,
+        ac = st.accent_color,
+        hbg = st.hero_bg,
+        hfg = st.hero_fg,
         hf = st.head_font,
-        ac = st.accent_color,
-        ts = st.title_sz_hp,
-        t = xml_esc(&brief.title)
-    ));
-    // Subtitle
-    body.push_str(&format!(
-        r#"<w:p><w:pPr><w:spacing w:after="160"/><w:pBdr><w:bottom w:val="single" w:sz="8" w:space="6" w:color="{ac}"/></w:pBdr></w:pPr><w:r><w:rPr><w:rFonts w:ascii="{bf}" w:hAnsi="{bf}"/><w:color w:val="64748B"/><w:sz w:val="20"/></w:rPr><w:t>{sub}</w:t></w:r></w:p>"#,
-        ac = st.accent_color,
         bf = st.body_font,
-        sub = xml_esc(&brief.subtitle)
+        ts = st.title_sz_hp,
+        t = xml_esc(&brief.title),
+        sub = xml_esc(&brief.subtitle),
+        tn = xml_esc(&theme.name),
     ));
 
     // Executive Overview Callout Box
-    body.push_str(&render_docx_callout(&st, "Overview", &brief.overview));
+    body.push_str(&render_docx_callout(&st, "Overview & Core Thesis", &brief.overview));
+
+    // 2-Column Visual Key Takeaways Snapshot Card Grid
+    if brief.sections.len() >= 2 {
+        let s1 = &brief.sections[0];
+        let s2 = &brief.sections[1];
+        let p1 = s1
+            .bullets
+            .first()
+            .or_else(|| s1.paragraphs.first())
+            .cloned()
+            .unwrap_or_default();
+        let p2 = s2
+            .bullets
+            .first()
+            .or_else(|| s2.paragraphs.first())
+            .cloned()
+            .unwrap_or_default();
+        body.push_str(&format!(
+            r#"<w:p><w:pPr><w:spacing w:after="80"/></w:pPr></w:p><w:tbl><w:tblPr><w:tblW w:w="9360" w:type="dxa"/><w:tblBorders><w:top w:val="single" w:sz="6" w:space="0" w:color="{bdr}"/><w:bottom w:val="single" w:sz="6" w:space="0" w:color="{bdr}"/><w:left w:val="single" w:sz="18" w:space="0" w:color="{ac}"/><w:right w:val="single" w:sz="6" w:space="0" w:color="{bdr}"/><w:insideV w:val="single" w:sz="12" w:space="0" w:color="FFFFFF"/></w:tblBorders><w:tblCellMar><w:top w:w="100" w:type="dxa"/><w:bottom w:w="100" w:type="dxa"/><w:left w:w="140" w:type="dxa"/><w:right w:w="140" w:type="dxa"/></w:tblCellMar></w:tblPr><w:tr><w:tc><w:tcPr><w:tcW w:w="4680" w:type="dxa"/><w:shd w:val="clear" w:color="auto" w:fill="{stbg}"/></w:tcPr><w:p><w:pPr><w:spacing w:after="40"/></w:pPr><w:r><w:rPr><w:rFonts w:ascii="{hf}" w:hAnsi="{hf}"/><w:b/><w:color w:val="{ac}"/><w:sz w:val="20"/></w:rPr><w:t>{h1}</w:t></w:r></w:p><w:p><w:pPr><w:spacing w:after="10"/></w:pPr><w:r><w:rPr><w:rFonts w:ascii="{bf}" w:hAnsi="{bf}"/><w:color w:val="{bc}"/><w:sz w:val="19"/></w:rPr><w:t>{b1}</w:t></w:r></w:p></w:tc><w:tc><w:tcPr><w:tcW w:w="4680" w:type="dxa"/><w:shd w:val="clear" w:color="auto" w:fill="{stbg}"/></w:tcPr><w:p><w:pPr><w:spacing w:after="40"/></w:pPr><w:r><w:rPr><w:rFonts w:ascii="{hf}" w:hAnsi="{hf}"/><w:b/><w:color w:val="{ac2}"/><w:sz w:val="20"/></w:rPr><w:t>{h2}</w:t></w:r></w:p><w:p><w:pPr><w:spacing w:after="10"/></w:pPr><w:r><w:rPr><w:rFonts w:ascii="{bf}" w:hAnsi="{bf}"/><w:color w:val="{bc}"/><w:sz w:val="19"/></w:rPr><w:t>{b2}</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#,
+            bdr = st.tbl_border_hex,
+            ac = st.accent_color,
+            ac2 = st.accent_alt,
+            stbg = st.surface_tint,
+            hf = st.head_font,
+            bf = st.body_font,
+            bc = st.body_color,
+            h1 = xml_esc(&s1.heading),
+            b1 = xml_esc(&shorten_to_words(&p1, 26)),
+            h2 = xml_esc(&s2.heading),
+            b2 = xml_esc(&shorten_to_words(&p2, 26)),
+        ));
+    }
 
     // Sections
     for sec in &brief.sections {
@@ -1037,7 +1215,7 @@ fn render_docx_table(st: &DocStyle, tbl: &TableSpec) -> String {
     out.push_str("</w:tr>");
 
     for (r_idx, row) in tbl.rows.iter().enumerate() {
-        let bg = if r_idx % 2 == 1 { st.tbl_zebra_bg } else { "FFFFFF" };
+        let bg = if r_idx % 2 == 1 { st.tbl_zebra_bg.as_str() } else { "FFFFFF" };
         out.push_str("<w:tr>");
         for (c_idx, cell) in row.iter().enumerate() {
             let fmt = tbl.number_formats.get(c_idx).copied().unwrap_or(CellFmt::Text);
@@ -1071,53 +1249,167 @@ fn format_cell_display(cell: &TableCell, fmt: CellFmt) -> String {
 
 // ---------------- Native 16:9 OOXML .pptx Builder ----------------
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SlideArchetype {
+    HeroCover,
+    Roadmap,
+    BentoGrid,
+    ContentSplit,
+    SpotlightCallout,
+    Table,
+    References,
+    RawMorphXml,
+}
+
 struct SlideModel {
     title: String,
     bullets: Vec<String>,
     image_idx: Option<usize>,
     table: Option<TableSpec>,
-    is_hero: bool,
+    archetype: SlideArchetype,
+    callout: Option<(String, String)>,
+    raw_xml: Option<String>,
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn build_pptx_bytes(brief: &ResearchBrief) -> Result<Vec<u8>> {
+    let theme = themes::select_theme(brief.context, &brief.title, None);
+    let dirs = DeckPluginDirectives::default();
+    build_pptx_bytes_themed(brief, &theme, &dirs)
+}
+
+pub fn build_pptx_bytes_themed(
+    brief: &ResearchBrief,
+    theme: &ThemePalette,
+    dirs: &DeckPluginDirectives,
+) -> Result<Vec<u8>> {
     validate_brief_content(brief)?;
-    let (bg_hex, title_bg_hex, accent_hex, text_hex, title_fg_hex, max_bullets, max_words) =
-        match brief.context {
-            DocContext::Academic => ("FAFAFA", "0F2942", "0E7490", "1E293B", "FFFFFF", 6usize, 60usize),
-            DocContext::Formal => ("FFFFFF", "0B1F3A", "334155", "1F2937", "FFFFFF", 5usize, 50usize),
-            DocContext::Informal => ("FFFBF5", "111827", "6366F1", "1F2937", "FFFFFF", 4usize, 35usize),
-        };
+    let (max_bullets, max_words) = match brief.context {
+        DocContext::Academic => (5usize, 58usize),
+        DocContext::Formal => (4usize, 48usize),
+        DocContext::Informal => (4usize, 36usize),
+    };
+
+    let bg_hex = theme.slide_bg.as_str();
+    let hero_bg_hex = theme.hero_bg.as_str();
+    let accent_hex = theme.accent.as_str();
+    let accent_alt_hex = theme.accent_alt.as_str();
+    let surface_hex = theme.surface_tint.as_str();
+    let hero_fg_hex = theme.text_on_hero.as_str();
+    let body_fg_hex = if theme.is_dark { "E2E8F0" } else { theme.text_primary.as_str() };
+    let slide_title_fg = if theme.is_dark { hero_fg_hex } else { hero_bg_hex };
+
+    // Ensure at least 1 hero raster image exists when SVG Mask Morph is enabled
+    let mut deck_images = brief.images.clone();
+    if dirs.enable_svg_mask_morph && deck_images.is_empty() {
+        if let Ok(fallback_hero) = media_fetch::generate_hero_backdrop_png(
+            &brief.title,
+            hero_bg_hex,
+            accent_hex,
+            accent_alt_hex,
+        ) {
+            deck_images.push(fallback_hero);
+        }
+    }
 
     let mut slides: Vec<SlideModel> = Vec::new();
-    slides.push(SlideModel {
-        title: brief.title.clone(),
-        bullets: vec![
-            brief.subtitle.clone(),
-            shorten_to_words(&brief.overview, max_words),
-        ],
-        image_idx: None,
-        table: None,
-        is_hero: true,
-    });
+    let mut next_img = 0usize;
 
+    if dirs.enable_svg_mask_morph && !deck_images.is_empty() {
+        let (_, svg_d) =
+            plugins::builtin_svg_silhouette_for_topic(&brief.title, dirs.custom_svg_path.as_deref());
+        let (s1_xml, s2_xml) = plugins::build_svg_mask_morph_slide_pair(
+            &brief.title,
+            &brief.subtitle,
+            &shorten_to_words(&brief.overview, max_words),
+            theme,
+            &svg_d,
+            "rIdPic1",
+        );
+        slides.push(SlideModel {
+            title: brief.title.clone(),
+            bullets: Vec::new(),
+            image_idx: Some(0),
+            table: None,
+            archetype: SlideArchetype::RawMorphXml,
+            callout: None,
+            raw_xml: Some(s1_xml),
+        });
+        slides.push(SlideModel {
+            title: format!("{} — Revealed", brief.title),
+            bullets: Vec::new(),
+            image_idx: Some(0),
+            table: None,
+            archetype: SlideArchetype::RawMorphXml,
+            callout: None,
+            raw_xml: Some(s2_xml),
+        });
+        if deck_images.len() > 1 {
+            next_img = 1;
+        }
+    } else {
+        slides.push(SlideModel {
+            title: brief.title.clone(),
+            bullets: vec![
+                brief.subtitle.clone(),
+                shorten_to_words(&brief.overview, max_words),
+            ],
+            image_idx: None,
+            table: None,
+            archetype: SlideArchetype::HeroCover,
+            callout: None,
+            raw_xml: None,
+        });
+    }
+
+    // Visual Numbered Roadmap Strip
     if brief.sections.len() >= 2 {
         let agenda: Vec<String> = brief
             .sections
             .iter()
-            .take(max_bullets)
+            .take(4)
             .map(|s| s.heading.clone())
             .collect();
         slides.push(SlideModel {
-            title: "Agenda & Core Focus".into(),
+            title: "Visual Roadmap".into(),
             bullets: agenda,
             image_idx: None,
             table: None,
-            is_hero: false,
+            archetype: SlideArchetype::Roadmap,
+            callout: None,
+            raw_xml: None,
         });
     }
 
-    let mut next_img = 0usize;
-    for sec in brief.sections.iter().take(5) {
+    // Modular 3-Card Bento Grid (auto on >= 3 sections or forced by `bento-grid-cards`)
+    if brief.sections.len() >= 3 || (dirs.force_bento_grid && !brief.sections.is_empty()) {
+        let cards: Vec<String> = brief
+            .sections
+            .iter()
+            .take(3)
+            .map(|s| {
+                let txt = s
+                    .bullets
+                    .first()
+                    .or_else(|| s.paragraphs.first())
+                    .cloned()
+                    .unwrap_or_else(|| s.heading.clone());
+                format!("{}::{}", s.heading, shorten_to_words(&txt, 22))
+            })
+            .collect();
+        slides.push(SlideModel {
+            title: "Core Pillars & Key Concepts".into(),
+            bullets: cards,
+            image_idx: None,
+            table: None,
+            archetype: SlideArchetype::BentoGrid,
+            callout: None,
+            raw_xml: None,
+        });
+    }
+
+    // Content Split & Spotlight Callout Archetypes
+    for (s_idx, sec) in brief.sections.iter().take(4).enumerate() {
         let mut pts = Vec::new();
         for b in sec.bullets.iter().take(max_bullets) {
             pts.push(shorten_to_words(b, 14));
@@ -1132,13 +1424,8 @@ pub fn build_pptx_bytes(brief: &ResearchBrief) -> Result<Vec<u8>> {
                 }
             }
         }
-        if let Some((ct, cb)) = &sec.callout {
-            if pts.len() < max_bullets {
-                pts.push(format!("{}: {}", ct, shorten_to_words(cb, 14)));
-            }
-        }
         pts = enforce_word_cap(pts, max_bullets, max_words);
-        let attach_img = if next_img < brief.images.len() {
+        let attach_img = if next_img < deck_images.len() && (dirs.force_split_hero || s_idx % 2 == 0 || deck_images.len() > 1) {
             let idx = next_img;
             next_img += 1;
             Some(idx)
@@ -1150,22 +1437,36 @@ pub fn build_pptx_bytes(brief: &ResearchBrief) -> Result<Vec<u8>> {
             bullets: pts,
             image_idx: attach_img,
             table: None,
-            is_hero: false,
+            archetype: SlideArchetype::ContentSplit,
+            callout: sec.callout.clone(),
+            raw_xml: None,
         });
+
+        if let Some((ref ct, ref cb)) = sec.callout {
+            slides.push(SlideModel {
+                title: ct.clone(),
+                bullets: Vec::new(),
+                image_idx: None,
+                table: None,
+                archetype: SlideArchetype::SpotlightCallout,
+                callout: Some((ct.clone(), cb.clone())),
+                raw_xml: None,
+            });
+        }
     }
 
-    // Visual showcase slide if an image remains unplaced
-    if next_img < brief.images.len() {
+    if next_img < deck_images.len() {
         slides.push(SlideModel {
-            title: brief.images[next_img].title.clone(),
-            bullets: vec![brief.images[next_img].caption.clone()],
+            title: deck_images[next_img].title.clone(),
+            bullets: vec![deck_images[next_img].caption.clone()],
             image_idx: Some(next_img),
             table: None,
-            is_hero: false,
+            archetype: SlideArchetype::ContentSplit,
+            callout: None,
+            raw_xml: None,
         });
     }
 
-    // Table slide (compact top rows so it fits crisply inside 16:9 canvas)
     if let Some(tbl) = brief.tables.first() {
         let mut trimmed = tbl.clone();
         trimmed.rows.truncate(10);
@@ -1174,7 +1475,9 @@ pub fn build_pptx_bytes(brief: &ResearchBrief) -> Result<Vec<u8>> {
             bullets: Vec::new(),
             image_idx: None,
             table: Some(trimmed),
-            is_hero: false,
+            archetype: SlideArchetype::Table,
+            callout: None,
+            raw_xml: None,
         });
     }
 
@@ -1184,7 +1487,9 @@ pub fn build_pptx_bytes(brief: &ResearchBrief) -> Result<Vec<u8>> {
             bullets: brief.references.iter().take(5).map(|r| r.chars().take(95).collect()).collect(),
             image_idx: None,
             table: None,
-            is_hero: false,
+            archetype: SlideArchetype::References,
+            callout: None,
+            raw_xml: None,
         });
     }
 
@@ -1253,10 +1558,22 @@ pub fn build_pptx_bytes(brief: &ResearchBrief) -> Result<Vec<u8>> {
 
     zip.add_text(
         "ppt/theme/theme1.xml",
-        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="FRIDAY Theme">
-  <a:themeElements><a:clrScheme name="FRIDAY"><a:dk1><a:srgbClr val="0F2942"/></a:dk1><a:lt1><a:srgbClr val="FFFFFF"/></a:lt1><a:dk2><a:srgbClr val="1E293B"/></a:dk2><a:lt2><a:srgbClr val="F8FAFC"/></a:lt2><a:accent1><a:srgbClr val="0E7490"/></a:accent1><a:accent2><a:srgbClr val="2563EB"/></a:accent2><a:accent3><a:srgbClr val="10B981"/></a:accent3><a:accent4><a:srgbClr val="F59E0B"/></a:accent4><a:accent5><a:srgbClr val="6366F1"/></a:accent5><a:accent6><a:srgbClr val="EC4899"/></a:accent6><a:hlink><a:srgbClr val="0284C7"/></a:hlink><a:folHlink><a:srgbClr val="7C3AED"/></a:folHlink></a:clrScheme><a:fontScheme name="Modern"><a:majorFont><a:latin typeface="Segoe UI"/><a:ea typeface=""/><a:cs typeface=""/></a:majorFont><a:minorFont><a:latin typeface="Calibri"/><a:ea typeface=""/><a:cs typeface=""/></a:minorFont></a:fontScheme><a:fmtScheme name="Clean"><a:fillStyleLst><a:solidFill><a:schemeClr val="phClr"/></a:solidFill><a:solidFill><a:schemeClr val="phClr"/></a:solidFill><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:fillStyleLst><a:lnStyleLst><a:ln w="9525"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:ln><a:ln w="9525"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:ln><a:ln w="9525"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:ln></a:lnStyleLst><a:effectStyleLst><a:effectStyle><a:effectLst/></a:effectStyle><a:effectStyle><a:effectLst/></a:effectStyle><a:effectStyle><a:effectLst/></a:effectStyle></a:effectStyleLst><a:bgFillStyleLst><a:solidFill><a:schemeClr val="phClr"/></a:solidFill><a:solidFill><a:schemeClr val="phClr"/></a:solidFill><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:bgFillStyleLst></a:fmtScheme></a:themeElements>
+        &format!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="{tname}">
+  <a:themeElements><a:clrScheme name="{tid}"><a:dk1><a:srgbClr val="{dk1}"/></a:dk1><a:lt1><a:srgbClr val="{lt1}"/></a:lt1><a:dk2><a:srgbClr val="{dk2}"/></a:dk2><a:lt2><a:srgbClr val="{lt2}"/></a:lt2><a:accent1><a:srgbClr val="{ac1}"/></a:accent1><a:accent2><a:srgbClr val="{ac2}"/></a:accent2><a:accent3><a:srgbClr val="10B981"/></a:accent3><a:accent4><a:srgbClr val="F59E0B"/></a:accent4><a:accent5><a:srgbClr val="6366F1"/></a:accent5><a:accent6><a:srgbClr val="EC4899"/></a:accent6><a:hlink><a:srgbClr val="{ac1}"/></a:hlink><a:folHlink><a:srgbClr val="{ac2}"/></a:folHlink></a:clrScheme><a:fontScheme name="Modern"><a:majorFont><a:latin typeface="{hf}"/><a:ea typeface=""/><a:cs typeface=""/></a:majorFont><a:minorFont><a:latin typeface="{bf}"/><a:ea typeface=""/><a:cs typeface=""/></a:minorFont></a:fontScheme><a:fmtScheme name="Clean"><a:fillStyleLst><a:solidFill><a:schemeClr val="phClr"/></a:solidFill><a:solidFill><a:schemeClr val="phClr"/></a:solidFill><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:fillStyleLst><a:lnStyleLst><a:ln w="9525"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:ln><a:ln w="9525"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:ln><a:ln w="9525"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:ln></a:lnStyleLst><a:effectStyleLst><a:effectStyle><a:effectLst/></a:effectStyle><a:effectStyle><a:effectLst/></a:effectStyle><a:effectStyle><a:effectLst/></a:effectStyle></a:effectStyleLst><a:bgFillStyleLst><a:solidFill><a:schemeClr val="phClr"/></a:solidFill><a:solidFill><a:schemeClr val="phClr"/></a:solidFill><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:bgFillStyleLst></a:fmtScheme></a:themeElements>
 </a:theme>"#,
+            tname = xml_esc(&theme.name),
+            tid = xml_esc(&theme.id),
+            dk1 = hero_bg_hex,
+            lt1 = bg_hex,
+            dk2 = theme.text_primary,
+            lt2 = surface_hex,
+            ac1 = accent_hex,
+            ac2 = accent_alt_hex,
+            hf = theme.slide_head_font,
+            bf = theme.slide_body_font,
+        ),
     );
 
     zip.add_text(
@@ -1292,16 +1609,12 @@ pub fn build_pptx_bytes(brief: &ResearchBrief) -> Result<Vec<u8>> {
 </p:sldLayout>"#,
     );
 
-    for (idx, img) in brief.images.iter().enumerate() {
+    for (idx, img) in deck_images.iter().enumerate() {
         zip.add_bytes(&format!("ppt/media/image{}.png", idx + 1), &img.png_bytes, false);
     }
 
     for (i, s) in slides.iter().enumerate() {
         let slide_num = i + 1;
-        let sld_bg = if s.is_hero { title_bg_hex } else { bg_hex };
-        let fg_title = if s.is_hero { title_fg_hex } else { title_bg_hex };
-        let fg_body = if s.is_hero { "CBD5E1" } else { text_hex };
-
         let mut s_rels = String::from(
             r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
@@ -1321,65 +1634,143 @@ pub fn build_pptx_bytes(brief: &ResearchBrief) -> Result<Vec<u8>> {
         s_rels.push_str("</Relationships>");
         zip.add_text(&format!("ppt/slides/_rels/slide{}.xml.rels", slide_num), &s_rels);
 
-        let body_w = if img_rid.is_some() { "6100000" } else { "10800000" };
+        if let Some(ref raw_sld) = s.raw_xml {
+            zip.add_text(&format!("ppt/slides/slide{}.xml", slide_num), raw_sld);
+            continue;
+        }
+
+        let is_hero = s.archetype == SlideArchetype::HeroCover;
+        let is_spot = s.archetype == SlideArchetype::SpotlightCallout;
+        let sld_bg = if is_hero || is_spot { hero_bg_hex } else { bg_hex };
+        let fg_title = if is_hero || is_spot { hero_fg_hex } else { slide_title_fg };
+        let fg_body = if is_hero || is_spot { hero_fg_hex } else { body_fg_hex };
+
         let mut shapes = String::new();
-        // Top accent bar
+        // Dual accent top & side geometric frame
         shapes.push_str(&format!(
-            r#"<p:sp><p:nvSpPr><p:cNvPr id="2" name="AccentBar"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="12192000" cy="110000"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:solidFill><a:srgbClr val="{}"/></a:solidFill><a:ln><a:noFill/></a:ln></p:spPr></p:sp>"#,
+            r#"<p:sp><p:nvSpPr><p:cNvPr id="2" name="AccentBar"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="12192000" cy="115000"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:solidFill><a:srgbClr val="{}"/></a:solidFill><a:ln><a:noFill/></a:ln></p:spPr></p:sp>"#,
             accent_hex
         ));
-
-        // Title textbox
-        let title_y = if s.is_hero { "1700000" } else { "340000" };
-        let title_sz = if s.is_hero { "3600" } else { "2800" };
         shapes.push_str(&format!(
-            r#"<p:sp><p:nvSpPr><p:cNvPr id="3" name="Title"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="685800" y="{ty}"/><a:ext cx="10820400" cy="900000"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:noFill/></p:spPr><p:txBody><a:bodyPr wrap="square"/><a:lstStyle/><a:p><a:r><a:rPr lang="en-US" sz="{tsz}" b="1"><a:solidFill><a:srgbClr val="{fg}"/></a:solidFill></a:rPr><a:t>{txt}</a:t></a:r></a:p></p:txBody></p:sp>"#,
-            ty = title_y,
-            tsz = title_sz,
-            fg = fg_title,
-            txt = xml_esc(&s.title)
+            r#"<p:sp><p:nvSpPr><p:cNvPr id="12" name="AccentStripeAlt"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="0" y="115000"/><a:ext cx="3650000" cy="45000"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:solidFill><a:srgbClr val="{}"/></a:solidFill><a:ln><a:noFill/></a:ln></p:spPr></p:sp>"#,
+            accent_alt_hex
         ));
 
-        // Bullets or Table
-        if !s.bullets.is_empty() {
-            let body_y = if s.is_hero { "2900000" } else { "1450000" };
-            let mut paras = String::new();
-            for b in &s.bullets {
-                let b_sz = if s.is_hero { "1800" } else { "1900" };
-                let prefix = if s.is_hero { "" } else { "• " };
-                paras.push_str(&format!(
-                    r#"<a:p><a:pPr marL="228600" indent="-150000"><a:spcAft><a:spcPts val="1200"/></a:spcAft></a:pPr><a:r><a:rPr lang="en-US" sz="{bsz}"><a:solidFill><a:srgbClr val="{fg}"/></a:solidFill></a:rPr><a:t>{pre}{txt}</a:t></a:r></a:p>"#,
-                    bsz = b_sz,
-                    fg = fg_body,
-                    pre = prefix,
-                    txt = xml_esc(b)
+        match s.archetype {
+            SlideArchetype::Roadmap => {
+                shapes.push_str(&render_pptx_title(&s.title, fg_title, 340000, 2800));
+                let cnt = s.bullets.len().max(1);
+                let step_w = 10_600_000 / cnt as i64;
+                for (bi, item) in s.bullets.iter().enumerate() {
+                    let bx = 760_000 + (bi as i64) * step_w;
+                    let card_w = step_w - 220_000;
+                    shapes.push_str(&format!(
+                        r#"<p:sp><p:nvSpPr><p:cNvPr id="{id}" name="RoadCard{bi}"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="{bx}" y="1750000"/><a:ext cx="{cw}" cy="4100000"/></a:xfrm><a:prstGeom prst="roundRect"><a:avLst><a:gd name="adj" fmla="val 7000"/></a:avLst></a:prstGeom><a:solidFill><a:srgbClr val="{cbg}"/></a:solidFill><a:ln w="19050"><a:solidFill><a:srgbClr val="{ac}"/></a:solidFill></a:ln></p:spPr><p:txBody><a:bodyPr wrap="square" anchor="t" tIns="260000" lIns="180000" rIns="180000"/><a:lstStyle/><a:p><a:pPr><a:spcAft><a:spcPts val="1400"/></a:spcAft></a:pPr><a:r><a:rPr lang="en-US" sz="2800" b="1"><a:solidFill><a:srgbClr val="{ac}"/></a:solidFill></a:rPr><a:t>0{num}</a:t></a:r></a:p><a:p><a:r><a:rPr lang="en-US" sz="1700" b="1"><a:solidFill><a:srgbClr val="{fg}"/></a:solidFill></a:rPr><a:t>{txt}</a:t></a:r></a:p></p:txBody></p:sp>"#,
+                        id = 20 + bi,
+                        bx = bx,
+                        cw = card_w,
+                        cbg = surface_hex,
+                        ac = if bi % 2 == 0 { accent_hex } else { accent_alt_hex },
+                        fg = body_fg_hex,
+                        num = bi + 1,
+                        txt = xml_esc(item),
+                    ));
+                }
+            }
+            SlideArchetype::BentoGrid => {
+                shapes.push_str(&render_pptx_title(&s.title, fg_title, 340000, 2800));
+                let cnt = s.bullets.len().clamp(1, 3);
+                let col_w = (10_820_400 - (cnt as i64 - 1) * 260_000) / cnt as i64;
+                for (bi, raw_card) in s.bullets.iter().take(3).enumerate() {
+                    let (ch, cb) = raw_card.split_once("::").unwrap_or(("Key Pillar", raw_card.as_str()));
+                    let bx = 685_800 + (bi as i64) * (col_w + 260_000);
+                    let card_acc = if bi % 2 == 0 { accent_hex } else { accent_alt_hex };
+                    shapes.push_str(&format!(
+                        r#"<p:sp><p:nvSpPr><p:cNvPr id="{id}" name="BentoCard{bi}"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="{bx}" y="1550000"/><a:ext cx="{cw}" cy="4450000"/></a:xfrm><a:prstGeom prst="roundRect"><a:avLst><a:gd name="adj" fmla="val 6500"/></a:avLst></a:prstGeom><a:solidFill><a:srgbClr val="{cbg}"/></a:solidFill><a:ln w="25400"><a:solidFill><a:srgbClr val="{ac}"/></a:solidFill></a:ln></p:spPr><p:txBody><a:bodyPr wrap="square" anchor="t" tIns="280000" lIns="200000" rIns="200000"/><a:lstStyle/><a:p><a:pPr><a:spcAft><a:spcPts val="1400"/></a:spcAft></a:pPr><a:r><a:rPr lang="en-US" sz="1900" b="1"><a:solidFill><a:srgbClr val="{ac}"/></a:solidFill></a:rPr><a:t>{head}</a:t></a:r></a:p><a:p><a:r><a:rPr lang="en-US" sz="1550"><a:solidFill><a:srgbClr val="{fg}"/></a:solidFill></a:rPr><a:t>{body}</a:t></a:r></a:p></p:txBody></p:sp>"#,
+                        id = 30 + bi,
+                        bx = bx,
+                        cw = col_w,
+                        cbg = surface_hex,
+                        ac = card_acc,
+                        fg = body_fg_hex,
+                        head = xml_esc(ch),
+                        body = xml_esc(cb),
+                    ));
+                }
+            }
+            SlideArchetype::SpotlightCallout => {
+                let (ct, cb) = s.callout.as_ref().map(|(a, b)| (a.as_str(), b.as_str())).unwrap_or((s.title.as_str(), ""));
+                shapes.push_str(&format!(
+                    r#"<p:sp><p:nvSpPr><p:cNvPr id="3" name="SpotlightCard"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="980000" y="1350000"/><a:ext cx="10232000" cy="4350000"/></a:xfrm><a:prstGeom prst="roundRect"><a:avLst><a:gd name="adj" fmla="val 5000"/></a:avLst></a:prstGeom><a:solidFill><a:srgbClr val="{cbg}"/></a:solidFill><a:ln w="38100"><a:solidFill><a:srgbClr val="{ac}"/></a:solidFill></a:ln></p:spPr><p:txBody><a:bodyPr wrap="square" anchor="ctr" lIns="420000" rIns="420000"/><a:lstStyle/><a:p><a:pPr algn="ctr"><a:spcAft><a:spcPts val="1800"/></a:spcAft></a:pPr><a:r><a:rPr lang="en-US" sz="2800" b="1"><a:solidFill><a:srgbClr val="{ac}"/></a:solidFill></a:rPr><a:t>{ct}</a:t></a:r></a:p><a:p><a:pPr algn="ctr"/><a:r><a:rPr lang="en-US" sz="2000"><a:solidFill><a:srgbClr val="{fg}"/></a:solidFill></a:rPr><a:t>{cb}</a:t></a:r></a:p></p:txBody></p:sp>"#,
+                    cbg = if theme.is_dark { surface_hex } else { "FFFFFF" },
+                    ac = accent_hex,
+                    fg = body_fg_hex,
+                    ct = xml_esc(ct),
+                    cb = xml_esc(cb),
                 ));
             }
-            shapes.push_str(&format!(
-                r#"<p:sp><p:nvSpPr><p:cNvPr id="4" name="Body"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="685800" y="{by}"/><a:ext cx="{bw}" cy="4600000"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:noFill/></p:spPr><p:txBody><a:bodyPr wrap="square"/><a:lstStyle/>{paras}</p:txBody></p:sp>"#,
-                by = body_y,
-                bw = body_w,
-                paras = paras
-            ));
-        }
+            _ => {
+                let title_y = if is_hero { 1680000 } else { 340000 };
+                let title_sz = if is_hero { 3600 } else { 2800 };
+                shapes.push_str(&render_pptx_title(&s.title, fg_title, title_y, title_sz));
 
-        if let (Some(rid), Some(img_idx)) = (&img_rid, s.image_idx) {
-            let img = &brief.images[img_idx];
-            let max_w: i64 = 4_350_000;
-            let max_h: i64 = 4_200_000;
-            let aspect = img.width.max(1) as f64 / img.height.max(1) as f64;
-            let (pw, ph) = if (max_w as f64 / aspect) <= max_h as f64 {
-                (max_w, (max_w as f64 / aspect).round() as i64)
-            } else {
-                ((max_h as f64 * aspect).round() as i64, max_h)
-            };
-            shapes.push_str(&format!(
-                r#"<p:pic><p:nvPicPr><p:cNvPr id="5" name="Visual"/><p:cNvPicPr/><p:nvPr/></p:nvPicPr><p:blipFill><a:blip r:embed="{rid}"/><a:stretch><a:fillRect/></a:stretch></p:blipFill><p:spPr><a:xfrm><a:off x="7200000" y="1500000"/><a:ext cx="{pw}" cy="{ph}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr></p:pic>"#
-            ));
-        }
+                if !s.bullets.is_empty() {
+                    let body_y = if is_hero { 2850000 } else { 1450000 };
+                    let body_w = if img_rid.is_some() { 6100000 } else { 10800000 };
+                    // Place subtle translucent card behind content bullets so slides read crisply
+                    if !is_hero {
+                        shapes.push_str(&format!(
+                            r#"<p:sp><p:nvSpPr><p:cNvPr id="14" name="ContentPanel"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="620000" y="1360000"/><a:ext cx="{bw}" cy="4800000"/></a:xfrm><a:prstGeom prst="roundRect"><a:avLst><a:gd name="adj" fmla="val 3500"/></a:avLst></a:prstGeom><a:solidFill><a:srgbClr val="{cbg}"/></a:solidFill><a:ln w="12700"><a:solidFill><a:srgbClr val="{ac}"/></a:solidFill></a:ln></p:spPr></p:sp>"#,
+                            bw = body_w + 140000,
+                            cbg = surface_hex,
+                            ac = theme.tbl_border,
+                        ));
+                    }
+                    let mut paras = String::new();
+                    for b in &s.bullets {
+                        let b_sz = if is_hero { 1800 } else { 1850 };
+                        let prefix = if is_hero { "" } else { "▸ " };
+                        paras.push_str(&format!(
+                            r#"<a:p><a:pPr marL="240000" indent="-160000"><a:spcAft><a:spcPts val="1200"/></a:spcAft></a:pPr><a:r><a:rPr lang="en-US" sz="{bsz}"><a:solidFill><a:srgbClr val="{fg}"/></a:solidFill></a:rPr><a:t>{pre}{txt}</a:t></a:r></a:p>"#,
+                            bsz = b_sz,
+                            fg = fg_body,
+                            pre = prefix,
+                            txt = xml_esc(b)
+                        ));
+                    }
+                    shapes.push_str(&format!(
+                        r#"<p:sp><p:nvSpPr><p:cNvPr id="4" name="Body"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="740000" y="{by}"/><a:ext cx="{bw}" cy="4600000"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:noFill/></p:spPr><p:txBody><a:bodyPr wrap="square"/><a:lstStyle/>{paras}</p:txBody></p:sp>"#,
+                        by = body_y,
+                        bw = body_w - 80000,
+                        paras = paras
+                    ));
+                }
 
-        if let Some(ref tbl) = s.table {
-            shapes.push_str(&render_pptx_table(tbl, title_bg_hex, text_hex));
+                if let (Some(rid), Some(img_idx)) = (&img_rid, s.image_idx) {
+                    let img = &deck_images[img_idx];
+                    let max_w: i64 = 4_350_000;
+                    let max_h: i64 = 4_200_000;
+                    let aspect = img.width.max(1) as f64 / img.height.max(1) as f64;
+                    let (pw, ph) = if (max_w as f64 / aspect) <= max_h as f64 {
+                        (max_w, (max_w as f64 / aspect).round() as i64)
+                    } else {
+                        ((max_h as f64 * aspect).round() as i64, max_h)
+                    };
+                    shapes.push_str(&format!(
+                        r#"<p:sp><p:nvSpPr><p:cNvPr id="15" name="ImgFrame"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="7160000" y="1460000"/><a:ext cx="{fw}" cy="{fh}"/></a:xfrm><a:prstGeom prst="roundRect"><a:avLst><a:gd name="adj" fmla="val 3500"/></a:avLst></a:prstGeom><a:solidFill><a:srgbClr val="{ac}"/></a:solidFill></p:spPr></p:sp><p:pic><p:nvPicPr><p:cNvPr id="5" name="Visual"/><p:cNvPicPr/><p:nvPr/></p:nvPicPr><p:blipFill><a:blip r:embed="{rid}"/><a:stretch><a:fillRect/></a:stretch></p:blipFill><p:spPr><a:xfrm><a:off x="7200000" y="1500000"/><a:ext cx="{pw}" cy="{ph}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr></p:pic>"#,
+                        fw = pw + 80000,
+                        fh = ph + 80000,
+                        ac = accent_hex,
+                        rid = rid,
+                        pw = pw,
+                        ph = ph,
+                    ));
+                }
+
+                if let Some(ref tbl) = s.table {
+                    shapes.push_str(&render_pptx_table(tbl, &theme.tbl_hdr_bg, body_fg_hex, &theme.tbl_hdr_fg, &theme.tbl_zebra_bg));
+                }
+            }
         }
 
         let slide_xml = format!(
@@ -1403,7 +1794,17 @@ pub fn build_pptx_bytes(brief: &ResearchBrief) -> Result<Vec<u8>> {
     zip.finish_bytes()
 }
 
-fn render_pptx_table(tbl: &TableSpec, hdr_hex: &str, text_hex: &str) -> String {
+fn render_pptx_title(title: &str, fg: &str, ty: i64, sz: u32) -> String {
+    format!(
+        r#"<p:sp><p:nvSpPr><p:cNvPr id="3" name="Title"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="685800" y="{ty}"/><a:ext cx="10820400" cy="900000"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:noFill/></p:spPr><p:txBody><a:bodyPr wrap="square"/><a:lstStyle/><a:p><a:r><a:rPr lang="en-US" sz="{sz}" b="1"><a:solidFill><a:srgbClr val="{fg}"/></a:solidFill></a:rPr><a:t>{txt}</a:t></a:r></a:p></p:txBody></p:sp>"#,
+        ty = ty,
+        sz = sz,
+        fg = fg,
+        txt = xml_esc(title),
+    )
+}
+
+fn render_pptx_table(tbl: &TableSpec, hdr_hex: &str, text_hex: &str, hdr_fg: &str, zebra_hex: &str) -> String {
     let cols = tbl.headers.len().max(1);
     let col_w = 10_800_000 / cols;
     let mut grid = String::new();
@@ -1414,22 +1815,24 @@ fn render_pptx_table(tbl: &TableSpec, hdr_hex: &str, text_hex: &str) -> String {
     trs.push_str("<a:tr h=\"420000\">");
     for h in &tbl.headers {
         trs.push_str(&format!(
-            r#"<a:tc><a:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:rPr lang="en-US" sz="1300" b="1"><a:solidFill><a:srgbClr val="FFFFFF"/></a:solidFill></a:rPr><a:t>{}</a:t></a:r></a:p></a:txBody><a:tcPr><a:solidFill><a:srgbClr val="{}"/></a:solidFill></a:tcPr></a:tc>"#,
-            xml_esc(h),
-            hdr_hex
+            r#"<a:tc><a:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:rPr lang="en-US" sz="1300" b="1"><a:solidFill><a:srgbClr val="{hfg}"/></a:solidFill></a:rPr><a:t>{h}</a:t></a:r></a:p></a:txBody><a:tcPr><a:solidFill><a:srgbClr val="{hbg}"/></a:solidFill></a:tcPr></a:tc>"#,
+            hfg = hdr_fg,
+            h = xml_esc(h),
+            hbg = hdr_hex
         ));
     }
     trs.push_str("</a:tr>");
 
     for (ri, row) in tbl.rows.iter().take(10).enumerate() {
-        let fill = if ri % 2 == 1 { "F1F5F9" } else { "FFFFFF" };
+        let fill = if ri % 2 == 1 { zebra_hex } else { "FFFFFF" };
+        let fg_cell = if text_hex == "E2E8F0" { "1E293B" } else { text_hex };
         trs.push_str("<a:tr h=\"360000\">");
         for (ci, cell) in row.iter().enumerate() {
             let fmt = tbl.number_formats.get(ci).copied().unwrap_or(CellFmt::Text);
             let txt = format_cell_display(cell, fmt);
             trs.push_str(&format!(
                 r#"<a:tc><a:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:rPr lang="en-US" sz="1200"><a:solidFill><a:srgbClr val="{}"/></a:solidFill></a:rPr><a:t>{}</a:t></a:r></a:p></a:txBody><a:tcPr><a:solidFill><a:srgbClr val="{}"/></a:solidFill></a:tcPr></a:tc>"#,
-                text_hex,
+                fg_cell,
                 xml_esc(&txt),
                 fill
             ));
@@ -1473,7 +1876,13 @@ fn enforce_word_cap(bullets: Vec<String>, max_bullets: usize, max_words: usize) 
 
 // ---------------- Native OOXML .xlsx Builder (Real Formulas, Freeze Panes, AutoFilter, AutoWidth) ----------------
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn build_xlsx_bytes(brief: &ResearchBrief) -> Result<Vec<u8>> {
+    let theme = themes::select_theme(brief.context, &brief.title, None);
+    build_xlsx_bytes_themed(brief, &theme)
+}
+
+pub fn build_xlsx_bytes_themed(brief: &ResearchBrief, theme: &ThemePalette) -> Result<Vec<u8>> {
     validate_brief_content(brief)?;
     let tbl = brief
         .tables
@@ -1487,7 +1896,7 @@ pub fn build_xlsx_bytes(brief: &ResearchBrief) -> Result<Vec<u8>> {
             number_formats: vec![CellFmt::Text, CellFmt::Text],
         });
 
-    let st = style_for(brief.context, true);
+    let st = style_from_theme(brief.context, true, theme);
     let mut zip = ZipBuilder::new();
     zip.add_text(
         "[Content_Types].xml",
@@ -1685,6 +2094,28 @@ pub fn build_xlsx_bytes(brief: &ResearchBrief) -> Result<Vec<u8>> {
         total_row_idx = tbl.rows.len() + 1;
     }
 
+    // Conditional color-scale formatting on numeric columns
+    let mut cond_xml = String::new();
+    let last_data_r = tbl.rows.len() + 1;
+    if last_data_r >= 3 {
+        let num_ranges: Vec<String> = numeric_cols
+            .iter()
+            .enumerate()
+            .filter_map(|(ci, &is_n)| is_n.then(|| {
+                let c = col_letter(ci);
+                format!("{c}2:{c}{last_data_r}")
+            }))
+            .collect();
+        if !num_ranges.is_empty() {
+            let sq = num_ranges.join(" ");
+            cond_xml = format!(
+                "\n  <conditionalFormatting sqref=\"{sq}\">\n    <cfRule type=\"colorScale\" priority=\"1\">\n      <colorScale><cfvo type=\"min\"/><cfvo type=\"max\"/><color rgb=\"FFECFDF5\"/><color rgb=\"FF{ac}\"/></colorScale>\n    </cfRule>\n  </conditionalFormatting>",
+                sq = sq,
+                ac = theme.accent,
+            );
+        }
+    }
+
     let mut cols_xml = String::from("  <cols>\n");
     for (ci, chars) in max_col_chars.iter().enumerate() {
         let w = ((*chars as f64) + 5.0).clamp(12.0, 56.0);
@@ -1697,7 +2128,6 @@ pub fn build_xlsx_bytes(brief: &ResearchBrief) -> Result<Vec<u8>> {
     cols_xml.push_str("  </cols>\n");
 
     let last_col = col_letter(ncols - 1);
-    let last_data_r = tbl.rows.len() + 1;
     let sheet_xml = format!(
         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
@@ -1705,7 +2135,7 @@ pub fn build_xlsx_bytes(brief: &ResearchBrief) -> Result<Vec<u8>> {
   <sheetFormatPr defaultRowHeight="19"/>
 {cols_xml}  <sheetData>
 {rows_xml}  </sheetData>
-  <autoFilter ref="A1:{last_col}{last_data_r}"/>
+  <autoFilter ref="A1:{last_col}{last_data_r}"/>{cond_xml}
 </worksheet>"#,
     );
     let _ = total_row_idx;
@@ -1755,6 +2185,19 @@ pub fn save_generated_artifact(
     paths: &AppPaths,
     wordcraft_cli: Option<&Path>,
 ) -> Result<PathBuf> {
+    let theme = themes::select_theme(brief.context, &brief.title, None);
+    let dirs = DeckPluginDirectives::default();
+    save_generated_artifact_themed(brief, fmt, paths, wordcraft_cli, &theme, &dirs)
+}
+
+pub fn save_generated_artifact_themed(
+    brief: &ResearchBrief,
+    fmt: DocFormat,
+    paths: &AppPaths,
+    wordcraft_cli: Option<&Path>,
+    theme: &ThemePalette,
+    dirs: &DeckPluginDirectives,
+) -> Result<PathBuf> {
     let sub = match fmt {
         DocFormat::Docx => "Docs",
         DocFormat::Pptx => "Decks",
@@ -1768,23 +2211,23 @@ pub fn save_generated_artifact(
     match fmt {
         DocFormat::Docx => {
             let out = dir.join(format!("{}.docx", slug));
-            std::fs::write(&out, build_docx_bytes(brief)?)?;
+            std::fs::write(&out, build_docx_bytes_themed(brief, theme)?)?;
             Ok(out)
         }
         DocFormat::Pptx => {
             let out = dir.join(format!("{}.pptx", slug));
-            std::fs::write(&out, build_pptx_bytes(brief)?)?;
+            std::fs::write(&out, build_pptx_bytes_themed(brief, theme, dirs)?)?;
             Ok(out)
         }
         DocFormat::Xlsx => {
             let out = dir.join(format!("{}.xlsx", slug));
-            std::fs::write(&out, build_xlsx_bytes(brief)?)?;
+            std::fs::write(&out, build_xlsx_bytes_themed(brief, theme)?)?;
             Ok(out)
         }
         DocFormat::Pdf => {
             let tmp_docx = dir.join(format!("{}_src.docx", slug));
             let out_pdf = dir.join(format!("{}.pdf", slug));
-            std::fs::write(&tmp_docx, build_docx_bytes(brief)?)?;
+            std::fs::write(&tmp_docx, build_docx_bytes_themed(brief, theme)?)?;
             if let Some(cli) = wordcraft_cli {
                 let status = std::process::Command::new(cli)
                     .args([
@@ -1890,5 +2333,56 @@ mod tests {
         assert!(acad.contains("Times New Roman"));
         assert!(formal.contains("Calibri"));
         assert!(casual.contains("Segoe UI"));
+    }
+
+    #[test]
+    fn test_quantum_mechanics_svg_mask_morph_and_multi_theme_bento() {
+        let tmp_root = std::env::temp_dir().join("friday_docgen_plugin_test");
+        let _ = std::fs::remove_dir_all(&tmp_root);
+        let paths = AppPaths {
+            exe_dir: tmp_root.clone(),
+            data_dir: tmp_root.clone(),
+            db_path: tmp_root.join("test.db"),
+            vault_path: tmp_root.join("vault.zst"),
+            notes_dir: tmp_root.join("notes"),
+        };
+        let pm = crate::plugins::PluginManager::load_or_seed(&paths);
+        let prompt = "make a deck on Quantum Mechanics using svg-mask-morph + neon-physics-theme + bento-grid-cards";
+        let skills = pm.resolve_skills_for_prompt(prompt);
+        assert!(skills.iter().any(|s| s == "svg-mask-morph"), "skills: {:?}", skills);
+        assert!(skills.iter().any(|s| s == "neon-physics-theme"));
+        assert!(skills.iter().any(|s| s == "bento-grid-cards"));
+
+        let mut brief = build_research_brief(prompt, None, false, true, &|_, _| {}).unwrap();
+        assert_eq!(brief.title, "Quantum Mechanics");
+        assert!(!brief.sections.is_empty());
+
+        let mut theme = crate::themes::select_theme(brief.context, &brief.raw_topic, None);
+        // Academic Physics default should NOT be flat generic blue (#1E3A8A / #2563EB)
+        assert_ne!(theme.hero_bg, "0F2942");
+        let topic_copy = brief.raw_topic.clone();
+        let mut b_ref = Some(&mut brief);
+        let dirs = pm.run_hooks_for_skill_list(&skills, &topic_copy, &mut theme, &mut b_ref);
+        assert!(dirs.enable_svg_mask_morph);
+        assert!(dirs.force_bento_grid);
+        assert_eq!(theme.slide_bg, "0F172A");
+
+        let pptx_bytes = build_pptx_bytes_themed(&brief, &theme, &dirs).unwrap();
+        let tmp_pptx = tmp_root.join("quantum_morph_test.pptx");
+        std::fs::write(&tmp_pptx, &pptx_bytes).unwrap();
+        let slide_entries =
+            ooxml_zip::read_zip_entries_matching(&tmp_pptx, |n| n.starts_with("ppt/slides/slide") && n.ends_with(".xml"), 512_000)
+                .unwrap();
+        assert!(slide_entries.len() >= 5, "Expected >= 5 slides, got {}", slide_entries.len());
+        let joined: String = slide_entries
+            .iter()
+            .map(|(_, b)| String::from_utf8_lossy(b).into_owned())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(joined.contains("!!mask_reveal"), "Missing SVG cutout Morph name !!mask_reveal");
+        assert!(joined.contains("p159:morph"), "Missing Morph XML transition");
+        assert!(joined.contains("a:custGeom"), "Missing SVG compound cutout custGeom");
+        assert_no_boilerplate(&ooxml_zip::extract_document_plain_text(&tmp_pptx, 20_000)).unwrap();
+        let _ = std::fs::remove_dir_all(&tmp_root);
     }
 }

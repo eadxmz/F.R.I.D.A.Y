@@ -1,4 +1,5 @@
 use chrono::{Local, Timelike};
+use std::collections::VecDeque;
 
 #[derive(Debug, Clone, Default)]
 pub struct ChatContext {
@@ -17,10 +18,32 @@ pub struct ChatReply {
     pub is_off_topic_in_study: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sentiment {
+    Neutral,
+    Stressed,
+    Tired,
+    Excited,
+    Curious,
+    Frustrated,
+    Joking,
+}
+
+#[derive(Debug, Clone)]
+pub struct ConversationTurn {
+    #[allow(dead_code)]
+    pub user: String,
+    #[allow(dead_code)]
+    pub reply: String,
+    pub topic: String,
+    pub sentiment: Sentiment,
+}
+
 pub struct ChatEngine {
     last_topic: Option<String>,
     last_reply: Option<String>,
     last_followup: Option<String>,
+    pub memory: VecDeque<ConversationTurn>,
     turn_count: u64,
 }
 
@@ -36,6 +59,7 @@ impl ChatEngine {
             last_topic: None,
             last_reply: None,
             last_followup: None,
+            memory: VecDeque::with_capacity(10),
             turn_count: 0,
         }
     }
@@ -393,7 +417,7 @@ impl ChatEngine {
                 "Got it. Standing by if you need anything."
             }
             .to_string();
-            self.record("casual", &msg, None);
+            self.record_turn(raw, "casual", &msg, None, Sentiment::Neutral);
             return Some(ChatReply {
                 text: msg,
                 follow_ups: vec![],
@@ -404,15 +428,192 @@ impl ChatEngine {
         None
     }
 
+    /// Always-On Open-Ended Conversational Synthesizer (Layer 3/4 Fallback):
+    /// Handles ANY arbitrary human sentence with sentiment empathy, conversation memory,
+    /// entity reflection, and actionable quick chips (zero dead errors, zero LLMs).
+    pub fn respond_open_ended(&mut self, raw: &str, ctx: &ChatContext) -> ChatReply {
+        let norm = normalize_chat_input(raw);
+        let sentiment = detect_sentiment(&norm);
+        let entity = extract_focus_entity(&norm);
+        let prev_topic = self
+            .memory
+            .back()
+            .map(|t| t.topic.clone())
+            .filter(|t| !t.is_empty() && t != "casual" && t != "greeting");
+
+        let reply = if ctx.study_mode_active && matches!(sentiment, Sentiment::Joking) {
+            "Good energy, though Study Mode is locked in—save the banter for your 10-minute break and let's solve the next doubt!".to_string()
+        } else if norm.starts_with("why") || norm.starts_with("what about") || norm.starts_with("how does") {
+            let anchor = entity
+                .as_deref()
+                .or(prev_topic.as_deref())
+                .unwrap_or("that");
+            format!(
+                "I heard you asking about {} — want me to run a fast zero-history Private Search or escalate to Google AI Mode?",
+                anchor
+            )
+        } else {
+            match sentiment {
+                Sentiment::Tired | Sentiment::Stressed => {
+                    "Take one slow breath, drink a sip of water, and pick just one tiny step next—small momentum flips the whole day."
+                        .to_string()
+                }
+                Sentiment::Frustrated => {
+                    "I hear the frustration. Drop the exact error, screenshot (`Alt+Shift+S`), or topic and we'll untangle it cleanly."
+                        .to_string()
+                }
+                Sentiment::Excited => {
+                    if let Some(ref ent) = entity {
+                        format!("Love that momentum on {}! Tell me if you want a deck, notes, or research on it.", ent)
+                    } else {
+                        "Love the momentum, boss—let's turn that spark into clean execution.".to_string()
+                    }
+                }
+                Sentiment::Joking => {
+                    if ctx.study_mode_active {
+                        "Solid one—now back to the textbook before I start grading your focus stats."
+                            .to_string()
+                    } else {
+                        "Fair play, boss! Ready whenever you want to actually break some code or crush a chapter."
+                            .to_string()
+                    }
+                }
+                Sentiment::Curious => {
+                    if let Some(ref ent) = entity {
+                        format!(
+                            "I don't have a built-in command matching '{}', but I can search the web privately or ask AI Mode right now.",
+                            ent
+                        )
+                    } else {
+                        "Good question—I can run a fast private search or open Google AI Mode on it for you."
+                            .to_string()
+                    }
+                }
+                Sentiment::Neutral => {
+                    if let Some(ref ent) = entity {
+                        format!(
+                            "Got it on '{}'. Want me to search it privately, save it as a note, or open Google AI Mode?",
+                            ent
+                        )
+                    } else if let Some(ref prev) = prev_topic {
+                        let tone_hint = self
+                            .memory
+                            .back()
+                            .filter(|t| matches!(t.sentiment, Sentiment::Tired | Sentiment::Stressed))
+                            .map(|_| " Take it steady—")
+                            .unwrap_or("");
+                        format!(
+                            "Still tracking our context ({}).{} Tell me whether you want an action, a search, or a quick study check.",
+                            prev, tone_hint
+                        )
+                    } else {
+                        "Heard you loud and clear, boss. Try a command, math expression, or tap Search / AI Mode below."
+                            .to_string()
+                    }
+                }
+            }
+        };
+
+        let topic_label = entity.clone().unwrap_or_else(|| "conversation".into());
+        let clean_q = raw.trim().to_string();
+        self.record_turn(raw, &topic_label, &reply, Some("Click AI Mode or Private Search to dig deeper."), sentiment);
+
+        ChatReply {
+            text: reply,
+            follow_ups: if clean_q.is_empty() {
+                vec!["?".into()]
+            } else {
+                vec![format!("search {}", clean_q), format!("ask ai mode {}", clean_q)]
+            },
+            is_off_topic_in_study: ctx.study_mode_active && matches!(sentiment, Sentiment::Joking),
+        }
+    }
+
     fn record(&mut self, topic: &str, reply: &str, followup: Option<&str>) {
+        self.record_turn("", topic, reply, followup, Sentiment::Neutral);
+    }
+
+    fn record_turn(
+        &mut self,
+        user_raw: &str,
+        topic: &str,
+        reply: &str,
+        followup: Option<&str>,
+        sentiment: Sentiment,
+    ) {
         self.last_topic = Some(topic.to_string());
         self.last_reply = Some(reply.to_string());
         self.last_followup = followup.map(str::to_string);
+        if self.memory.len() >= 10 {
+            self.memory.pop_front();
+        }
+        self.memory.push_back(ConversationTurn {
+            user: user_raw.to_string(),
+            reply: reply.to_string(),
+            topic: topic.to_string(),
+            sentiment,
+        });
+    }
+}
+
+pub fn detect_sentiment(norm: &str) -> Sentiment {
+    if ["tired", "exhausted", "sleepy", "burnout", "stressed", "overwhelmed", "anxious"]
+        .iter()
+        .any(|k| norm.contains(k))
+    {
+        return if norm.contains("stressed") || norm.contains("anxious") {
+            Sentiment::Stressed
+        } else {
+            Sentiment::Tired
+        };
+    }
+    if ["ugh", "broken", "annoying", "hate", "stuck", "wtf", "failing", "crash"]
+        .iter()
+        .any(|k| norm.contains(k))
+    {
+        return Sentiment::Frustrated;
+    }
+    if ["awesome", "hyped", "lets go", "let's go", "yay", "crushed", "nailed", "w "]
+        .iter()
+        .any(|k| norm.contains(k))
+    {
+        return Sentiment::Excited;
+    }
+    if ["lol", "haha", "lmao", "joke", "funny"].iter().any(|k| norm.contains(k)) {
+        return Sentiment::Joking;
+    }
+    if norm.contains('?')
+        || ["why", "how", "what", "when", "where", "wonder", "curious"]
+            .iter()
+            .any(|k| norm.starts_with(k) || norm.contains(&format!(" {} ", k)))
+    {
+        return Sentiment::Curious;
+    }
+    Sentiment::Neutral
+}
+
+fn extract_focus_entity(norm: &str) -> Option<String> {
+    const STOP: &[&str] = &[
+        "the", "and", "that", "this", "with", "from", "about", "what", "when", "where",
+        "which", "would", "could", "should", "have", "just", "like", "really", "very",
+        "today", "going", "want", "need", "think", "feel", "friday", "please", "tell",
+    ];
+    let tokens: Vec<&str> = norm
+        .split_whitespace()
+        .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()))
+        .filter(|w| w.len() >= 4 && !STOP.contains(w))
+        .take(3)
+        .collect();
+    if tokens.is_empty() {
+        None
+    } else {
+        Some(tokens.join(" "))
     }
 }
 
 pub fn normalize_chat_input(raw: &str) -> String {
-    let lower = raw.trim().to_lowercase();
+    let typo_fixed = crate::nlu::typo_and_noise_normalize(raw);
+    let lower = typo_fixed.trim().to_lowercase();
     let stripped: String = lower
         .chars()
         .filter(|c| c.is_alphanumeric() || c.is_whitespace() || *c == '\'')
@@ -519,5 +720,24 @@ mod tests {
             assert!(!ChatEngine::is_casual_chat(cringe), "Should NOT classify cringe term '{}'", cringe);
             assert!(engine.respond(cringe, &ctx).is_none());
         }
+    }
+
+    #[test]
+    fn test_typo_greetings_memory_and_open_ended_fallback() {
+        let mut engine = ChatEngine::new();
+        let ctx = ChatContext { working_set_mb: 16.5, ..Default::default() };
+
+        // Typo/noisy greetings ("wasssup", "wassdup", "hwo r u")
+        assert!(engine.respond("wasssup", &ctx).is_some());
+        assert!(engine.respond("wassdup", &ctx).is_some());
+        assert!(engine.respond("hwo r u", &ctx).is_some());
+
+        // Open-ended sentences NEVER return empty or dead errors
+        let tired_reply = engine.respond_open_ended("honestly feeling really exhausted right now", &ctx);
+        assert!(tired_reply.text.contains("water") || tired_reply.text.contains("breath"));
+
+        let cur_reply = engine.respond_open_ended("curious why dark energy accelerates galaxies", &ctx);
+        assert!(cur_reply.follow_ups.iter().any(|f| f.starts_with("search ") || f.starts_with("ask ai mode")));
+        assert!(engine.memory.len() >= 4);
     }
 }

@@ -271,6 +271,108 @@ impl ArtCraftSuite {
 
     /// Creates a real researched/computed, image-embedded, context-formatted OOXML document,
     /// slide deck, spreadsheet, or PDF in `Documents\FRIDAY_Exports\` and opens it in ArtCraft.
+    pub fn create_formatted_artifact_themed(
+        &self,
+        topic: &str,
+        raw_full_prompt: &str,
+        fmt: DocFormat,
+        vault: Option<&ZstdKnowledgeVault>,
+        paths: &AppPaths,
+        enable_web: bool,
+        open_gui: bool,
+        plugins: Option<&crate::plugins::PluginManager>,
+        on_progress: &(dyn Fn(f32, String) + Send + Sync),
+    ) -> Result<(PathBuf, String, Vec<String>)> {
+        let mut brief = doc_gen::build_research_brief(topic, vault, enable_web, true, on_progress)?;
+        let explicit_theme = crate::themes::extract_explicit_theme_flag(raw_full_prompt);
+        let mut theme =
+            crate::themes::select_theme(brief.context, &brief.raw_topic, explicit_theme.as_deref());
+        let mut dirs = crate::plugins::DeckPluginDirectives::default();
+        let mut resolved_skills: Vec<String> = Vec::new();
+        if let Some(pm) = plugins {
+            resolved_skills = pm.resolve_skills_for_prompt(raw_full_prompt);
+            if !resolved_skills.is_empty() {
+                let topic_copy = brief.raw_topic.clone();
+                let mut b_ref = Some(&mut brief);
+                dirs = pm.run_hooks_for_skill_list(
+                    &resolved_skills,
+                    &topic_copy,
+                    &mut theme,
+                    &mut b_ref,
+                );
+                if dirs.force_wikimedia_visuals && enable_web && brief.images.len() < 3 {
+                    let extra = crate::media_fetch::fetch_topic_images(&brief.raw_topic, 1);
+                    brief.images.extend(extra);
+                }
+            }
+        }
+
+        let word_cli = self
+            .apps
+            .get(&CraftKind::WordCraft)
+            .and_then(|a| a.cli_exe.as_deref());
+        let out_path =
+            doc_gen::save_generated_artifact_themed(&brief, fmt, paths, word_cli, &theme, &dirs)?;
+
+        if let Some(pm) = plugins {
+            if !resolved_skills.is_empty() {
+                pm.run_postprocess(&resolved_skills, &out_path, &brief.raw_topic);
+            }
+        }
+
+        let app_hint = match fmt {
+            DocFormat::Docx => "wordcraft",
+            DocFormat::Pptx => "deckcraft",
+            DocFormat::Xlsx => "gridcraft",
+            DocFormat::Pdf => "pdfcraft",
+        };
+        let open_note = if open_gui {
+            match self.open_file_in_app(Some(app_hint), Some(&out_path.to_string_lossy())) {
+                Ok(m) => m,
+                Err(_) => format!("Saved to {}", out_path.display()),
+            }
+        } else {
+            format!("Saved to {}", out_path.display())
+        };
+
+        let mut lines = Vec::new();
+        lines.push(format!("File: {}", out_path.display()));
+        lines.push(format!(
+            "Style: {} | Theme: {} | Format: {}",
+            brief.context.label(),
+            theme.name,
+            app_hint
+        ));
+        if !dirs.applied_skills.is_empty() {
+            lines.push(format!("Applied Skills: {}", dirs.applied_skills.join(" + ")));
+        }
+        lines.push(format!(
+            "Content: {} sections | {} tables | {} embedded visuals",
+            brief.sections.len(),
+            brief.tables.len(),
+            brief.images.len()
+        ));
+        lines.push(open_note.clone());
+        if !brief.references.is_empty() {
+            lines.push(format!("Sources: {}", brief.references.join(" ; ")));
+        }
+        let msg = if dirs.applied_skills.is_empty() {
+            format!(
+                "Created {} '{}' ({} theme). {}",
+                app_hint, brief.title, theme.name, open_note
+            )
+        } else {
+            format!(
+                "Created {} '{}' using {} ({} theme).",
+                app_hint,
+                brief.title,
+                dirs.applied_skills.join(" + "),
+                theme.name
+            )
+        };
+        Ok((out_path, msg, lines))
+    }
+
     pub fn create_formatted_artifact(
         &self,
         topic: &str,
@@ -367,6 +469,7 @@ impl ArtCraftSuite {
         fast_idx: &FastFileIndex,
         vault: Option<&ZstdKnowledgeVault>,
         paths: &AppPaths,
+        plugins: Option<&crate::plugins::PluginManager>,
         on_progress: &(dyn Fn(f32, String) + Send + Sync),
     ) -> Result<(String, Vec<String>, Option<PathBuf>)> {
         let trimmed = raw_cmd.trim();
@@ -400,13 +503,15 @@ impl ArtCraftSuite {
                 "wordcraft create ",
             ],
         ) {
-            let (path, msg, lines) = self.create_formatted_artifact(
+            let (path, msg, lines) = self.create_formatted_artifact_themed(
                 topic,
+                trimmed,
                 DocFormat::Docx,
                 vault,
                 paths,
                 true,
                 true,
+                plugins,
                 on_progress,
             )?;
             return Ok((msg, lines, Some(path)));
@@ -417,6 +522,11 @@ impl ArtCraftSuite {
             &lower,
             trimmed,
             &[
+                "make a deck on ",
+                "make a deck about ",
+                "create a deck on ",
+                "create a deck about ",
+                "create deck on ",
                 "make a presentation on ",
                 "make a presentation about ",
                 "create a presentation on ",
@@ -428,16 +538,48 @@ impl ArtCraftSuite {
                 "deckcraft create ",
             ],
         ) {
-            let (path, msg, lines) = self.create_formatted_artifact(
+            let (path, msg, lines) = self.create_formatted_artifact_themed(
                 topic,
+                trimmed,
                 DocFormat::Pptx,
                 vault,
                 paths,
                 true,
                 true,
+                plugins,
                 on_progress,
             )?;
             return Ok((msg, lines, Some(path)));
+        }
+
+        // 2a-bis. Explicit plugin mixing (`mix <skill1> + <skill2> for <topic>`)
+        if lower.starts_with("mix ") {
+            if let Some(for_pos) = lower.find(" for ") {
+                let topic = trimmed[for_pos + 5..].trim();
+                if !topic.is_empty() {
+                    let fmt = if lower.contains("spreadsheet") || lower.contains("excel") || lower.contains("sheet") {
+                        DocFormat::Xlsx
+                    } else if lower.contains("word") || lower.contains("doc ") || lower.contains("document") {
+                        DocFormat::Docx
+                    } else if lower.contains("pdf") {
+                        DocFormat::Pdf
+                    } else {
+                        DocFormat::Pptx
+                    };
+                    let (path, msg, lines) = self.create_formatted_artifact_themed(
+                        topic,
+                        trimmed,
+                        fmt,
+                        vault,
+                        paths,
+                        true,
+                        true,
+                        plugins,
+                        on_progress,
+                    )?;
+                    return Ok((msg, lines, Some(path)));
+                }
+            }
         }
 
         // 2b. GridCraft formula-backed XLSX creation
@@ -456,13 +598,15 @@ impl ArtCraftSuite {
                 "gridcraft create ",
             ],
         ) {
-            let (path, msg, lines) = self.create_formatted_artifact(
+            let (path, msg, lines) = self.create_formatted_artifact_themed(
                 topic,
+                trimmed,
                 DocFormat::Xlsx,
                 vault,
                 paths,
                 true,
                 true,
+                plugins,
                 on_progress,
             )?;
             return Ok((msg, lines, Some(path)));

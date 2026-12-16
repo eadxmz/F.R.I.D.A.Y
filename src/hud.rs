@@ -225,6 +225,7 @@ pub struct HudInner {
     pub pulse_phase: f32,
     pub hover_pos: Option<(f32, f32)>,
     pub active_tooltip: Option<(D2D_RECT_F, String)>,
+    pub desktop_abort: Option<Arc<AtomicBool>>,
     hit_zones: Vec<HitZone>,
     mouse_tracking: bool,
     dragging_orb: bool,
@@ -281,6 +282,7 @@ impl Default for HudState {
                 pulse_phase: 0.0,
                 hover_pos: None,
                 active_tooltip: None,
+                desktop_abort: None,
                 hit_zones: Vec::new(),
                 mouse_tracking: false,
                 dragging_orb: false,
@@ -339,6 +341,20 @@ impl HudState {
     pub fn set_piper_repair(&self, msg: Option<String>) {
         if let Ok(mut g) = self.inner.lock() {
             g.piper_repair_msg = msg;
+        }
+    }
+
+    pub fn set_desktop_abort(&self, flag: Arc<AtomicBool>) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.desktop_abort = Some(flag);
+        }
+    }
+
+    pub fn abort_desktop_loop(&self) {
+        if let Ok(g) = self.inner.lock() {
+            if let Some(ref flag) = g.desktop_abort {
+                flag.store(true, Ordering::SeqCst);
+            }
         }
     }
 
@@ -2585,6 +2601,7 @@ unsafe extern "system" fn hud_wnd_proc(
                 let vk = wparam as u16;
                 match vk {
                     VK_ESCAPE => {
+                        ctx.state.abort_desktop_loop();
                         let had_drawer = ctx
                             .state
                             .inner

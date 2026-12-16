@@ -8,6 +8,7 @@ use crate::artcraft::{ArtCraftSuite, CraftKind};
 use crate::chat::{ChatContext, ChatEngine};
 use crate::coach::{MemoryStore, PomodoroEngine, WorkflowSuggestion, ZstdKnowledgeVault};
 use crate::code_assist;
+use crate::desktop_agent::{self, DesktopAgentController};
 use crate::doc_gen;
 use crate::fast_search::{self, FastFileIndex};
 use crate::gui_auto;
@@ -18,6 +19,7 @@ use crate::media_ctrl;
 use crate::namaz;
 use crate::nlu::{parse_intent_plan, Intent};
 use crate::paths::AppPaths;
+use crate::plugins::PluginManager;
 use crate::private_search;
 use crate::solver;
 use crate::study_guard::StudyModeEngine;
@@ -79,6 +81,8 @@ pub struct AssistantCore {
     pub pomodoro: PomodoroEngine,
     pub study: StudyModeEngine,
     pub chat: ChatEngine,
+    pub plugins: PluginManager,
+    pub desktop_agent: DesktopAgentController,
     pub sandbox: SafetySandbox,
     pub tts: Option<Arc<LocalTtsEngine>>,
     pub searxng_url: Option<String>,
@@ -569,6 +573,7 @@ impl AssistantCore {
                     &self.fast_index,
                     Some(&self.vault),
                     &self.paths,
+                    Some(&self.plugins),
                     on_video_progress,
                 )?;
                 let mut lines: Vec<DrawerLine> = lines_raw
@@ -576,11 +581,13 @@ impl AssistantCore {
                     .map(|t| {
                         let tag = if t.starts_with("Try:") {
                             "TIP"
-                        } else if t.starts_with("Context:") {
-                            "CTX"
-                        } else if t.starts_with("Saved:") || t.starts_with("Path:") || t.starts_with("Project:") || t.starts_with("Opened:") {
+                        } else if t.starts_with("Style:") || t.starts_with("Context:") {
+                            "STYL"
+                        } else if t.starts_with("Applied Skills:") {
+                            "SKIL"
+                        } else if t.starts_with("File:") || t.starts_with("Saved:") || t.starts_with("Path:") || t.starts_with("Project:") || t.starts_with("Opened:") {
                             "PATH"
-                        } else if t.starts_with("Sections:") {
+                        } else if t.starts_with("Content:") || t.starts_with("Sections:") {
                             "INFO"
                         } else {
                             "CRAFT"
@@ -866,37 +873,89 @@ impl AssistantCore {
                         None => "Cleared SearXNG endpoint".into(),
                     }));
                 }
-                let report =
-                    private_search::search_ephemeral(&query, self.searxng_url.as_deref())?;
-                let mut lines: Vec<DrawerLine> = report
-                    .key_points
-                    .iter()
-                    .map(|p| DrawerLine {
-                        tag: "SUM".into(),
-                        text: p.clone(),
-                        action_cmd: None,
-                    })
-                    .collect();
-                for hit in &report.hits {
+                if let Ok(report) =
+                    private_search::search_ephemeral(&query, self.searxng_url.as_deref())
+                {
+                    let mut lines: Vec<DrawerLine> = Vec::new();
+                    if !report.summary.trim().is_empty() {
+                        lines.push(DrawerLine {
+                            tag: "ANS".into(),
+                            text: format!("Direct Answer: {}", report.summary),
+                            action_cmd: Some(format!("__copy:{}", report.summary)),
+                        });
+                    }
+                    for p in &report.key_points {
+                        lines.push(DrawerLine {
+                            tag: "FACT".into(),
+                            text: p.clone(),
+                            action_cmd: None,
+                        });
+                    }
+                    for hit in &report.hits {
+                        lines.push(DrawerLine {
+                            tag: "SRC".into(),
+                            text: private_search::format_source_card_line(hit),
+                            action_cmd: (!hit.url.is_empty()).then(|| hit.url.clone()),
+                        });
+                    }
                     lines.push(DrawerLine {
-                        tag: "LINK".into(),
-                        text: format!("{} — {}", hit.title, hit.url),
-                        action_cmd: Some(hit.url.clone()),
+                        tag: "AI".into(),
+                        text: "Want a deeper conversational synthesis? Escalate to Google AI Mode (udm=50)".into(),
+                        action_cmd: Some(format!("ask ai mode {}", query)),
+                    });
+                    lines.push(DrawerLine {
+                        tag: "PRIV".into(),
+                        text: report.source_note.clone(),
+                        action_cmd: None,
+                    });
+                    let status_preview: String = report.summary.chars().take(125).collect();
+                    let full_answer = report.summary.clone();
+                    return Ok(CommandOutcome {
+                        status_line: status_preview,
+                        spoken_text: Some(full_answer.clone()),
+                        drawer_title: Some("Private Research (Zero History + BM25)".into()),
+                        drawer_lines: lines,
+                        copy_payload: Some(full_answer),
+                        workflow_suggestion: None,
                     });
                 }
-                lines.push(DrawerLine {
-                    tag: "PRIV".into(),
-                    text: report.source_note.clone(),
-                    action_cmd: None,
-                });
-                let status_preview: String = report.summary.chars().take(115).collect();
-                let full_answer = report.summary.clone();
+
+                // Graceful Offline Fallback for PrivateSearch: check Zstd Vault first, then ChatEngine (zero dead errors!)
+                let v_hits = self.vault.lookup(&query);
+                if let Some(top) = v_hits.first() {
+                    let ans = format!("{}: {}", top.topic, top.answer);
+                    return Ok(CommandOutcome {
+                        status_line: ans.clone(),
+                        spoken_text: Some(ans.clone()),
+                        drawer_title: Some("Offline Knowledge Vault (Search Fallback)".into()),
+                        drawer_lines: vec![
+                            DrawerLine { tag: "ANS".into(), text: ans.clone(), action_cmd: Some(format!("__copy:{}", ans)) },
+                            DrawerLine { tag: "AI".into(), text: "Open in Google AI Mode (udm=50) when online".into(), action_cmd: Some(format!("ask ai mode {}", query)) },
+                        ],
+                        copy_payload: Some(ans),
+                        workflow_suggestion: None,
+                    });
+                }
+
+                let ctx = ChatContext {
+                    study_mode_active: self.study.active,
+                    study_block_note: self.study.badge_text(),
+                    next_namaz_note: self.study.namaz_countdown_text(),
+                    working_set_mb: sys_gov::get_working_set_mb(),
+                    recent_command: None,
+                };
+                let reply = self.chat.respond_open_ended(&query, &ctx);
+                let mut lines = vec![DrawerLine { tag: "OFFL".into(), text: reply.text.clone(), action_cmd: None }];
+                for fu in reply.follow_ups {
+                    let tag = if fu.starts_with("ask ai mode") { "AI" } else { "SUG" };
+                    lines.push(DrawerLine { tag: tag.into(), text: fu.clone(), action_cmd: Some(fu) });
+                }
                 Ok(CommandOutcome {
-                    status_line: status_preview,
-                    spoken_text: Some(full_answer.clone()),
-                    drawer_title: Some("Private Research (Zero History)".into()),
+                    status_line: reply.text.clone(),
+                    spoken_text: Some(reply.text.clone()),
+                    drawer_title: Some("Offline Contextual Fallback".into()),
                     drawer_lines: lines,
-                    copy_payload: Some(full_answer),
+                    copy_payload: Some(reply.text),
                     workflow_suggestion: None,
                 })
             }
@@ -1523,6 +1582,128 @@ impl AssistantCore {
                 }
                 Ok(CommandOutcome::simple("I'm listening—what would you like to do?"))
             }
+            Intent::NamazReply { text } => {
+                if let Some((msg, lines_raw)) =
+                    self.study.handle_namaz_reply(&text, &self.memory, Local::now())
+                {
+                    self.hud_state.set_live_badges(
+                        self.study.badge_text(),
+                        self.study.namaz_countdown_text(),
+                        None,
+                    );
+                    let lines = lines_raw
+                        .into_iter()
+                        .map(|l| DrawerLine {
+                            tag: "NAMAZ".into(),
+                            text: l,
+                            action_cmd: None,
+                        })
+                        .collect();
+                    return Ok(CommandOutcome {
+                        status_line: msg.clone(),
+                        spoken_text: Some(msg),
+                        drawer_title: Some("Namaz & Study Flow".into()),
+                        drawer_lines: lines,
+                        copy_payload: None,
+                        workflow_suggestion: None,
+                    });
+                }
+                let ctx = ChatContext {
+                    study_mode_active: self.study.active,
+                    study_block_note: self.study.badge_text(),
+                    next_namaz_note: self.study.namaz_countdown_text(),
+                    working_set_mb: sys_gov::get_working_set_mb(),
+                    recent_command: None,
+                };
+                let reply = self
+                    .chat
+                    .respond(&text, &ctx)
+                    .unwrap_or_else(|| self.chat.respond_open_ended(&text, &ctx));
+                Ok(CommandOutcome {
+                    status_line: reply.text.clone(),
+                    spoken_text: Some(reply.text.clone()),
+                    drawer_title: Some("F.R.I.D.A.Y.".into()),
+                    drawer_lines: vec![DrawerLine {
+                        tag: "CHAT".into(),
+                        text: reply.text,
+                        action_cmd: None,
+                    }],
+                    copy_payload: None,
+                    workflow_suggestion: None,
+                })
+            }
+            Intent::PluginCommand { action, arg } => match action.as_str() {
+                "list" => {
+                    let lines_raw = self.plugins.list_plugins_lines();
+                    let lines: Vec<DrawerLine> = lines_raw
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, l)| DrawerLine {
+                            tag: if i == 0 { "DIR".into() } else { "SKIL".into() },
+                            text: l,
+                            action_cmd: None,
+                        })
+                        .collect();
+                    let n = self.plugins.skills.len();
+                    Ok(CommandOutcome {
+                        status_line: format!("{} hot-reloadable skill plugin(s) loaded.", n),
+                        spoken_text: Some(format!("Loaded {} composable skill plugins.", n)),
+                        drawer_title: Some("Composable Skill & Plugin Registry".into()),
+                        drawer_lines: lines,
+                        copy_payload: Some(self.plugins.plugins_dir.to_string_lossy().into_owned()),
+                        workflow_suggestion: None,
+                    })
+                }
+                "reload" => {
+                    let cnt = self.plugins.reload()?;
+                    let msg = format!("Reloaded {} skill plugin(s) cleanly from disk.", cnt);
+                    Ok(CommandOutcome::simple(msg))
+                }
+                "create" => {
+                    let dir = self.plugins.create_plugin_scaffold(&arg, "presentation")?;
+                    let msg = format!("Created editable plugin scaffold at {}", dir.display());
+                    Ok(CommandOutcome::with_drawer(
+                        "New Skill Plugin Created",
+                        msg.clone(),
+                        vec![
+                            DrawerLine { tag: "DIR".into(), text: msg, action_cmd: Some(format!("__open_folder:{}", dir.display())) },
+                            DrawerLine { tag: "ACT".into(), text: format!("Test New Plugin '{}'", arg.trim()), action_cmd: Some(format!("test plugin {}", arg.trim())) },
+                        ],
+                    ))
+                }
+                "test" => {
+                    let out = self.plugins.test_plugin(&arg)?;
+                    let lines = out
+                        .into_iter()
+                        .map(|l| DrawerLine { tag: "TEST".into(), text: l, action_cmd: None })
+                        .collect();
+                    Ok(CommandOutcome::with_drawer(
+                        "Sandboxed Rhai Plugin Test Passed",
+                        format!("Plugin '{}' verified cleanly.", arg),
+                        lines,
+                    ))
+                }
+                _ => Ok(CommandOutcome::simple("Unknown plugin action.")),
+            },
+            Intent::DesktopAgent { goal } => {
+                let out = self.desktop_agent.execute_goal(
+                    &goal,
+                    false,
+                    &self.paths,
+                    &mut self.plugins,
+                    on_video_progress,
+                )?;
+                Ok(desktop_outcome_to_command_outcome(out))
+            }
+            Intent::DesktopConfirm { accept } => {
+                let out = self.desktop_agent.confirm_pending(
+                    accept,
+                    &self.paths,
+                    &mut self.plugins,
+                    on_video_progress,
+                )?;
+                Ok(desktop_outcome_to_command_outcome(out))
+            }
             Intent::FindFiles { query } => {
                 let (hits, elapsed_ms) = self.fast_index.search_natural(&query, 14)?;
                 if hits.is_empty() {
@@ -1873,20 +2054,29 @@ impl AssistantCore {
                 Ok(CommandOutcome::simple(format!("Searching web for {}.", query)))
             }
             Intent::RawPassthrough { text } => {
-                if let Ok(msg) = self.launcher.launch(&text, Some(&self.memory)) {
-                    return Ok(CommandOutcome::simple(msg));
+                // Layer 1a: Active Study Mode Namaz / Internal Guard Replies
+                if let Some((msg, lines_raw)) =
+                    self.study.handle_namaz_reply(&text, &self.memory, Local::now())
+                {
+                    self.hud_state.set_live_badges(
+                        self.study.badge_text(),
+                        self.study.namaz_countdown_text(),
+                        None,
+                    );
+                    let lines = lines_raw
+                        .into_iter()
+                        .map(|l| DrawerLine { tag: "NAMAZ".into(), text: l, action_cmd: None })
+                        .collect();
+                    return Ok(CommandOutcome {
+                        status_line: msg.clone(),
+                        spoken_text: Some(msg),
+                        drawer_title: Some("Namaz & Study Flow".into()),
+                        drawer_lines: lines,
+                        copy_payload: None,
+                        workflow_suggestion: None,
+                    });
                 }
-                let ctx = ChatContext {
-                    study_mode_active: self.study.active,
-                    study_block_note: self.study.badge_text(),
-                    next_namaz_note: self.study.namaz_countdown_text(),
-                    working_set_mb: sys_gov::get_working_set_mb(),
-                    recent_command: None,
-                };
-                if let Some(reply) = self.chat.respond(&text, &ctx) {
-                    return Ok(CommandOutcome::simple(reply.text));
-                }
-                if let Some(guard) = self.study.check_internal_query(&text, true) {
+                if let Some(guard) = self.study.check_internal_query(&text, false) {
                     return Ok(CommandOutcome {
                         status_line: if guard.return_to_lecture {
                             "__study_collapse_to_lecture".into()
@@ -1904,7 +2094,124 @@ impl AssistantCore {
                         workflow_suggestion: None,
                     });
                 }
-                anyhow::bail!("No app, solver, or command matched '{}'", text)
+
+                // Layer 1b: Installed App / URL / Direct Launch
+                if let Ok(msg) = self.launcher.launch(&text, Some(&self.memory)) {
+                    return Ok(CommandOutcome::simple(msg));
+                }
+
+                // Layer 1c: Local STEM / Symbolic Math Solver even without 'solve ' prefix
+                if let Some(res) = solver::try_solve(&text) {
+                    let _ = vision_ocr::write_clipboard_text(&res.answer);
+                    let lines = res
+                        .steps
+                        .into_iter()
+                        .map(|s| DrawerLine { tag: "STEP".into(), text: s, action_cmd: None })
+                        .collect();
+                    return Ok(CommandOutcome {
+                        status_line: format!("{} (copied)", res.summary),
+                        spoken_text: Some(res.summary),
+                        drawer_title: Some("Local Symbolic Solver".into()),
+                        drawer_lines: lines,
+                        copy_payload: Some(res.answer),
+                        workflow_suggestion: None,
+                    });
+                }
+
+                // Layer 2: Question / Factual Sentences -> Offline Knowledge Vault OR Private Research
+                let low = text.trim().to_lowercase();
+                let is_question = low.ends_with('?')
+                    || low.starts_with("why ")
+                    || low.starts_with("how ")
+                    || low.starts_with("what ")
+                    || low.starts_with("who ")
+                    || low.starts_with("when ")
+                    || low.starts_with("where ")
+                    || low.starts_with("which ")
+                    || low.starts_with("is ")
+                    || low.starts_with("are ")
+                    || low.starts_with("can ")
+                    || low.starts_with("does ")
+                    || low.starts_with("why");
+                if is_question && text.split_whitespace().count() >= 2 {
+                    let v_hits = self.vault.lookup(&text);
+                    if let Some(top) = v_hits.first() {
+                        return Ok(CommandOutcome {
+                            status_line: format!("[{}] {}: {}", top.subject, top.topic, top.answer),
+                            spoken_text: Some(top.answer.clone()),
+                            drawer_title: Some("Offline Knowledge Vault Answer".into()),
+                            drawer_lines: vec![
+                                DrawerLine { tag: "ANS".into(), text: format!("{}: {}", top.topic, top.answer), action_cmd: Some(format!("__copy:{}", top.answer)) },
+                                DrawerLine { tag: "AI".into(), text: "Want deeper AI Mode synthesis? Escalate to Google AI Mode (udm=50)".into(), action_cmd: Some(format!("ask ai mode {}", text)) },
+                            ],
+                            copy_payload: Some(top.answer.clone()),
+                            workflow_suggestion: None,
+                        });
+                    }
+                    if let Ok(rep) = private_search::search_ephemeral(&text, self.searxng_url.as_deref()) {
+                        if !rep.summary.trim().is_empty() && !rep.hits.is_empty() {
+                            let mut lines = vec![DrawerLine {
+                                tag: "ANS".into(),
+                                text: format!("Direct Answer: {}", rep.summary),
+                                action_cmd: Some(format!("__copy:{}", rep.summary)),
+                            }];
+                            for hit in rep.hits.iter().take(4) {
+                                lines.push(DrawerLine {
+                                    tag: "SRC".into(),
+                                    text: private_search::format_source_card_line(hit),
+                                    action_cmd: (!hit.url.is_empty()).then(|| hit.url.clone()),
+                                });
+                            }
+                            lines.push(DrawerLine {
+                                tag: "AI".into(),
+                                text: "Ask Google AI Mode (udm=50) for full breakdown".into(),
+                                action_cmd: Some(format!("ask ai mode {}", text)),
+                            });
+                            return Ok(CommandOutcome {
+                                status_line: rep.summary.chars().take(120).collect(),
+                                spoken_text: Some(rep.summary.clone()),
+                                drawer_title: Some("Researched Answer (Zero History)".into()),
+                                drawer_lines: lines,
+                                copy_payload: Some(rep.summary.clone()),
+                                workflow_suggestion: None,
+                            });
+                        }
+                    }
+                }
+
+                // Layer 3 & 4: Always-On Contextual Chat + Sentiment + Memory + Optional AI Mode Chip (ZERO dead errors!)
+                let ctx = ChatContext {
+                    study_mode_active: self.study.active,
+                    study_block_note: self.study.badge_text(),
+                    next_namaz_note: self.study.namaz_countdown_text(),
+                    working_set_mb: sys_gov::get_working_set_mb(),
+                    recent_command: None,
+                };
+                let reply = self
+                    .chat
+                    .respond(&text, &ctx)
+                    .unwrap_or_else(|| self.chat.respond_open_ended(&text, &ctx));
+                let mut lines = vec![DrawerLine {
+                    tag: "CHAT".into(),
+                    text: reply.text.clone(),
+                    action_cmd: None,
+                }];
+                for fu in reply.follow_ups {
+                    let tag = if fu.starts_with("ask ai mode") { "AI" } else { "SUG" };
+                    lines.push(DrawerLine {
+                        tag: tag.into(),
+                        text: fu.clone(),
+                        action_cmd: Some(fu),
+                    });
+                }
+                Ok(CommandOutcome {
+                    status_line: reply.text.clone(),
+                    spoken_text: Some(reply.text.clone()),
+                    drawer_title: Some("F.R.I.D.A.Y. Conversational Engine".into()),
+                    drawer_lines: lines,
+                    copy_payload: Some(reply.text),
+                    workflow_suggestion: None,
+                })
             }
         }
     }
@@ -1952,6 +2259,57 @@ impl AssistantCore {
     }
 }
 
+fn desktop_outcome_to_command_outcome(out: desktop_agent::DesktopLoopOutcome) -> CommandOutcome {
+    let mut lines: Vec<DrawerLine> = out
+        .logs
+        .into_iter()
+        .map(|l| DrawerLine {
+            tag: "CTRL".into(),
+            text: l,
+            action_cmd: None,
+        })
+        .collect();
+    if let Some(ref conf) = out.pending_confirmation {
+        lines.push(DrawerLine {
+            tag: "SAFE".into(),
+            text: format!("Confirm Action ({}) — {}", conf.action_label, conf.reason),
+            action_cmd: Some("confirm action".into()),
+        });
+        lines.push(DrawerLine {
+            tag: "STOP".into(),
+            text: "Cancel Action".into(),
+            action_cmd: Some("cancel action".into()),
+        });
+    }
+    if let Some(ref shot) = out.screenshot_path {
+        let p = shot.to_string_lossy().into_owned();
+        lines.push(DrawerLine {
+            tag: "IMG".into(),
+            text: format!("Open Screenshot ({})", shot.file_name().unwrap_or_default().to_string_lossy()),
+            action_cmd: Some(format!("__open_path:{}", p)),
+        });
+    }
+    if let Some(ref wf) = out.saved_workflow_path {
+        lines.push(DrawerLine {
+            tag: "DIR".into(),
+            text: format!("Open Saved Workflow Folder ({})", wf.display()),
+            action_cmd: Some(format!("__open_folder:{}", wf.display())),
+        });
+    }
+    CommandOutcome {
+        status_line: out.status_line.clone(),
+        spoken_text: Some(out.status_line.clone()),
+        drawer_title: Some(if out.pending_confirmation.is_some() {
+            "Desktop Control Policy Gate (Approval Required)".into()
+        } else {
+            "Autonomous Desktop Control".into()
+        }),
+        drawer_lines: lines,
+        copy_payload: Some(out.status_line),
+        workflow_suggestion: None,
+    }
+}
+
 pub fn parse_schedule_window(raw: &str) -> Option<(u32, u32)> {
     let low = raw.trim().to_lowercase();
     let (a, b) = low
@@ -1984,4 +2342,109 @@ fn parse_time_token_min(tok: &str) -> Option<u32> {
         h % 24
     };
     Some(h24 * 60 + m)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_core(dir: &Path) -> AssistantCore {
+        let _ = std::fs::create_dir_all(dir);
+        let paths = AppPaths {
+            exe_dir: dir.to_path_buf(),
+            data_dir: dir.to_path_buf(),
+            db_path: dir.join("router_test.db"),
+            vault_path: dir.join("vault.zst"),
+            notes_dir: dir.join("notes"),
+        };
+        let memory = MemoryStore::open(&paths.db_path).unwrap();
+        let vault = ZstdKnowledgeVault::load_or_seed(&paths.vault_path).unwrap();
+        let plugins = PluginManager::load_or_seed(&paths);
+        let artcraft = ArtCraftSuite {
+            apps: std::collections::BTreeMap::new(),
+        };
+        let launcher = UniversalLauncher::new(&[]);
+        let fast_index = Arc::new(FastFileIndex::new());
+        let pomodoro = PomodoroEngine::new();
+        let study = StudyModeEngine::load_from_memory(&memory);
+        let chat = ChatEngine::new();
+        let desktop_agent = DesktopAgentController::new();
+        let sandbox = SafetySandbox::new(vec![dir.to_path_buf()]).unwrap();
+        let hud_state = Arc::new(HudState::default());
+
+        AssistantCore {
+            paths,
+            launcher,
+            artcraft,
+            fast_index,
+            vault,
+            memory,
+            pomodoro,
+            study,
+            chat,
+            plugins,
+            desktop_agent,
+            sandbox,
+            tts: None,
+            searxng_url: None,
+            last_failed_query: None,
+            active_quiz_card_id: None,
+            pending_video_plan: None,
+            clipboard_recent: None,
+            hud_state,
+            hud_hwnd_raw: 0,
+        }
+    }
+
+    #[test]
+    fn test_router_plugins_policy_gate_typos_and_reply_every_sentence() {
+        let tmp = std::env::temp_dir().join("friday_router_e2e_test");
+        let _ = std::fs::remove_dir_all(&tmp);
+        let mut core = test_core(&tmp);
+        let noop = |_: f32, _: String| {};
+
+        // 1. Plugin Registry lifecycle (list -> create -> test -> reload)
+        let list_out = core.execute_command("list plugins", &noop).unwrap();
+        assert!(list_out.drawer_lines.iter().any(|l| l.text.contains("svg-mask-morph")));
+
+        let mk_out = core.execute_command("create plugin my-custom-viz", &noop).unwrap();
+        assert!(mk_out.status_line.contains("my-custom-viz"));
+
+        let test_out = core.execute_command("test plugin my-custom-viz", &noop).unwrap();
+        assert!(test_out.status_line.contains("verified"));
+
+        // 2. Typo-proof NLU & Greeting + 4-Layer "Reply to Every Sentence" (zero dead errors!)
+        let typo_greet = core.execute_command("wassdup", &noop).unwrap();
+        assert!(!typo_greet.status_line.is_empty());
+
+        let mood_reply = core
+            .execute_command("honestly feeling really exhausted right now", &noop)
+            .unwrap();
+        assert!(!mood_reply.status_line.is_empty());
+
+        let open_q = core
+            .execute_command("explain dopamine neurotransmitter briefly?", &noop)
+            .unwrap();
+        assert!(!open_q.status_line.is_empty());
+        assert!(!open_q.drawer_lines.is_empty());
+
+        // 3. Direct math without prefix
+        let math_out = core.execute_command("solve 6+7", &noop).unwrap();
+        assert!(math_out.status_line.contains("13"), "got: {}", math_out.status_line);
+
+        // 4. Desktop Agent Mandatory Destructive Policy Gate + Cancel
+        let gate = core
+            .execute_command("permanently delete all old logs", &noop)
+            .unwrap();
+        assert!(gate.status_line.contains("Confirmation Required"));
+        assert!(core.desktop_agent.pending.is_some());
+        assert!(gate.drawer_lines.iter().any(|l| l.action_cmd.as_deref() == Some("confirm action")));
+
+        let cancel = core.execute_command("cancel action", &noop).unwrap();
+        assert!(cancel.status_line.contains("Cancelled"));
+        assert!(core.desktop_agent.pending.is_none());
+
+        drop(core);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

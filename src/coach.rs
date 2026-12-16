@@ -676,6 +676,14 @@ impl MemoryStore {
                 PRIMARY KEY (study_date, subject)
             );
 
+            CREATE TABLE IF NOT EXISTS namaz_status (
+                date TEXT NOT NULL,
+                prayer_name TEXT NOT NULL,
+                completed_at TEXT NOT NULL,
+                skipped_reason TEXT NOT NULL DEFAULT '',
+                PRIMARY KEY (date, prayer_name)
+            );
+
             CREATE VIRTUAL TABLE IF NOT EXISTS doc_content_fts USING fts5(
                 full_path,
                 file_name,
@@ -1266,6 +1274,47 @@ impl MemoryStore {
         }
         out
     }
+
+    pub fn mark_namaz_completed(&self, date: &str, prayer_name: &str) {
+        let now_str = Local::now().format("%H:%M:%S").to_string();
+        let _ = self.conn.execute(
+            "INSERT INTO namaz_status (date, prayer_name, completed_at, skipped_reason)
+             VALUES (?1, ?2, ?3, '')
+             ON CONFLICT(date, prayer_name) DO UPDATE SET
+               completed_at = excluded.completed_at,
+               skipped_reason = ''",
+            params![date, prayer_name, now_str],
+        );
+    }
+
+    pub fn mark_namaz_skipped(&self, date: &str, prayer_name: &str, reason: &str) {
+        let _ = self.conn.execute(
+            "INSERT INTO namaz_status (date, prayer_name, completed_at, skipped_reason)
+             VALUES (?1, ?2, '', ?3)
+             ON CONFLICT(date, prayer_name) DO UPDATE SET
+               completed_at = '',
+               skipped_reason = excluded.skipped_reason",
+            params![date, prayer_name, reason],
+        );
+    }
+
+    pub fn get_namaz_status(&self, date: &str, prayer_name: &str) -> Option<(String, String)> {
+        self.conn
+            .query_row(
+                "SELECT completed_at, skipped_reason FROM namaz_status WHERE date = ?1 AND prayer_name = ?2",
+                params![date, prayer_name],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )
+            .ok()
+    }
+
+    pub fn is_namaz_handled_today(&self, date: &str, prayer_name: &str) -> bool {
+        if let Some((comp, skip)) = self.get_namaz_status(date, prayer_name) {
+            !comp.trim().is_empty() || !skip.trim().is_empty()
+        } else {
+            false
+        }
+    }
 }
 
 fn clean_app_label(raw: &str) -> String {
@@ -1307,5 +1356,18 @@ mod tests {
         }
         let sug = mem.discover_workflow_suggestion();
         assert!(sug.is_some());
+    }
+
+    #[test]
+    fn test_namaz_status_persistence() {
+        let mem = MemoryStore::open(Path::new(":memory:")).unwrap();
+        assert!(!mem.is_namaz_handled_today("2026-12-16", "Dhuhr"));
+        mem.mark_namaz_completed("2026-12-16", "Dhuhr");
+        assert!(mem.is_namaz_handled_today("2026-12-16", "Dhuhr"));
+        let st = mem.get_namaz_status("2026-12-16", "Dhuhr").unwrap();
+        assert!(!st.0.is_empty());
+
+        mem.mark_namaz_skipped("2026-12-16", "Maghrib", "travel");
+        assert!(mem.is_namaz_handled_today("2026-12-16", "Maghrib"));
     }
 }

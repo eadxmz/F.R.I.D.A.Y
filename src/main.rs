@@ -4,6 +4,7 @@ mod artcraft;
 mod chat;
 mod coach;
 mod code_assist;
+mod desktop_agent;
 mod doc_gen;
 mod fast_search;
 mod gui_auto;
@@ -17,11 +18,13 @@ mod nlu;
 mod observer;
 mod ooxml_zip;
 mod paths;
+mod plugins;
 mod private_search;
 mod router;
 mod solver;
 mod study_guard;
 mod sys_gov;
+mod themes;
 mod tray_menu;
 mod video_editor;
 mod vision_ocr;
@@ -326,6 +329,9 @@ fn run() -> Result<()> {
         hud_state.set_status("Study Mode Restored & Locked");
     }
     let chat = chat::ChatEngine::new();
+    let plugins = plugins::PluginManager::load_or_seed(&app_paths);
+    let desktop_agent = desktop_agent::DesktopAgentController::new();
+    hud_state.set_desktop_abort(desktop_agent.abort_flag.clone());
     let sandbox = sys_gov::SafetySandbox::new(vec![
         app_paths.data_dir.clone(),
         app_paths.exe_dir.clone(),
@@ -378,6 +384,8 @@ fn run() -> Result<()> {
             pomodoro,
             study,
             chat,
+            plugins,
+            desktop_agent,
             sandbox,
             tts: tts_w.clone(),
             searxng_url: None,

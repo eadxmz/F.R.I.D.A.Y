@@ -189,6 +189,41 @@ pub fn compute_jafari_times(date: NaiveDate, loc: &LocationConfig) -> JafariPray
     }
 }
 
+impl PrayerName {
+    /// Post-Azan active grace window in minutes during which turning on Study Mode
+    /// still recognizes an ongoing Namaz (Dhuhr includes lunch break: 75m; others: 40m).
+    pub fn grace_window_mins(self) -> u32 {
+        match self {
+            PrayerName::Dhuhr => 75,
+            PrayerName::Fajr | PrayerName::Maghrib | PrayerName::Isha => 40,
+            _ => 0,
+        }
+    }
+}
+
+impl JafariPrayerTimes {
+    /// Checks whether `now_min` falls inside the active post-Azan window of the most
+    /// recent obligatory prayer (`0..=75m` past Dhuhr, `0..=40m` past Fajr/Maghrib/Isha).
+    pub fn active_grace_prayer(&self, now_min: u32) -> Option<(PrayerName, u32)> {
+        let candidates = [
+            (PrayerName::Isha, self.isha_min),
+            (PrayerName::Maghrib, self.maghrib_min),
+            (PrayerName::Dhuhr, self.dhuhr_min),
+            (PrayerName::Fajr, self.fajr_min),
+        ];
+        for (prayer, start) in candidates {
+            if now_min >= start {
+                let elapsed = now_min - start;
+                if elapsed <= prayer.grace_window_mins() {
+                    return Some((prayer, elapsed));
+                }
+                return None;
+            }
+        }
+        None
+    }
+}
+
 pub fn today_jafari_times(loc: &LocationConfig) -> (JafariPrayerTimes, u32) {
     let now = Local::now();
     let date = now.date_naive();
@@ -304,5 +339,13 @@ mod tests {
         assert!(pt.isha_min > pt.maghrib_min + 25);
         assert!(PrayerName::Dhuhr.is_afternoon_lunch());
         assert!(!PrayerName::Maghrib.is_afternoon_lunch());
+
+        // Active grace window checks (Dhuhr: 0..=75m, Maghrib/Fajr/Isha: 0..=40m)
+        assert_eq!(pt.active_grace_prayer(pt.dhuhr_min + 18), Some((PrayerName::Dhuhr, 18)));
+        assert_eq!(pt.active_grace_prayer(pt.dhuhr_min + 75), Some((PrayerName::Dhuhr, 75)));
+        assert_eq!(pt.active_grace_prayer(pt.dhuhr_min + 76), None);
+        assert_eq!(pt.active_grace_prayer(pt.maghrib_min + 12), Some((PrayerName::Maghrib, 12)));
+        assert_eq!(pt.active_grace_prayer(pt.maghrib_min + 41), None);
+        assert_eq!(pt.active_grace_prayer(pt.fajr_min + 5), Some((PrayerName::Fajr, 5)));
     }
 }

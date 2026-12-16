@@ -173,6 +173,8 @@ pub struct StudyModeEngine {
     pub internal_strikes: u8,
     pub last_namaz_prealert: Option<(NaiveDate, PrayerName)>,
     pub last_namaz_paused: Option<(NaiveDate, PrayerName)>,
+    pub last_namaz_grace_prompted: Option<(NaiveDate, PrayerName)>,
+    pub pending_namaz_prompt: Option<(PrayerName, u32)>,
     pub ai_escalation_tokens: Vec<(String, Instant)>,
     pub pending_unlock: Option<EmergencyChallenge>,
     pub watchdog: Option<StudyWatchdogSupervisor>,
@@ -208,6 +210,8 @@ impl StudyModeEngine {
             internal_strikes: 0,
             last_namaz_prealert: None,
             last_namaz_paused: None,
+            last_namaz_grace_prompted: None,
+            pending_namaz_prompt: None,
             ai_escalation_tokens: Vec::new(),
             pending_unlock: None,
             watchdog: None,
@@ -304,9 +308,20 @@ impl StudyModeEngine {
     /// Immediately snapshots ALL visible top-level windows (`EnumWindows`), bookmarks any
     /// PW/YouTube/NCERT lecture in < 50 ms, locks process termination DACL, and spawns `friday-watchdog`.
     pub fn enable(&mut self, mem: &MemoryStore, paths: &AppPaths) -> Vec<String> {
+        self.enable_at(mem, paths, Local::now(), true)
+    }
+
+    pub fn enable_at(
+        &mut self,
+        mem: &MemoryStore,
+        paths: &AppPaths,
+        now: chrono::DateTime<Local>,
+        spawn_watchdog: bool,
+    ) -> Vec<String> {
         self.active = true;
         self.pause = None;
         self.pending_unlock = None;
+        self.pending_namaz_prompt = None;
         self.block_started = Instant::now();
         self.block_elapsed_secs = 0;
         self.last_water_at = Instant::now();
@@ -317,16 +332,193 @@ impl StudyModeEngine {
         self.ai_strikes = 0;
         self.internal_strikes = 0;
 
-        // Instant EnumWindows snapshot to anchor open lectures even if unfocused right now
-        self.anchor_best_open_lecture();
+        if !cfg!(test) {
+            self.anchor_best_open_lecture();
+        }
 
-        // Start companion self-healing watchdog + process DACL hardening
-        if self.watchdog.is_none() {
+        if spawn_watchdog && self.watchdog.is_none() {
             self.watchdog = StudyWatchdogSupervisor::start(paths);
         }
 
+        let today = now.date_naive();
+        let today_str = today.format("%Y-%m-%d").to_string();
+        let now_min = now.hour() * 60 + now.minute();
+        let pt = namaz::compute_jafari_times(today, &self.location);
+        let mut active_namaz_banner: Option<String> = None;
+
+        if let Some((prayer, elapsed)) = pt.active_grace_prayer(now_min) {
+            if !mem.is_namaz_handled_today(&today_str, prayer.label()) {
+                self.pending_namaz_prompt = Some((prayer, elapsed));
+                self.last_namaz_grace_prompted = Some((today, prayer));
+                let extra = if prayer.is_afternoon_lunch() {
+                    " & lunch"
+                } else {
+                    ""
+                };
+                active_namaz_banner = Some(format!(
+                    "Active {} Window: It is already {} minutes past {} Azan. Have you completed {}{}? Say 'already done' / 'ate and offered' to continue studying, or 'going now' to auto-pause.",
+                    prayer.label(),
+                    elapsed,
+                    prayer.label(),
+                    prayer.label(),
+                    extra
+                ));
+            }
+        }
+
         self.save_state(mem);
-        self.status_lines()
+        let mut lines = Vec::new();
+        if let Some(banner) = active_namaz_banner {
+            lines.push(banner);
+        }
+        lines.extend(self.status_lines());
+        lines
+    }
+
+    pub fn effective_whitelist(&self) -> Vec<String> {
+        let mut out = self.whitelist_terms.clone();
+        if let Some(ref lec) = self.lecture {
+            for kw in &lec.chapter_keywords {
+                if !out.contains(kw) {
+                    out.push(kw.clone());
+                }
+            }
+        }
+        out
+    }
+
+    /// Handles natural user replies about an active or paused Namaz window:
+    /// e.g. `"I already ate food and offered namaz"`, `"already done"`, `"going now"`, `"pause it"`.
+    pub fn handle_namaz_reply(
+        &mut self,
+        reply: &str,
+        mem: &MemoryStore,
+        now: chrono::DateTime<Local>,
+    ) -> Option<(String, Vec<String>)> {
+        if !self.active {
+            return None;
+        }
+        let low = reply.trim().to_lowercase();
+        let today = now.date_naive();
+        let today_str = today.format("%Y-%m-%d").to_string();
+        let now_min = now.hour() * 60 + now.minute();
+        let now_epoch = now.timestamp();
+
+        let mentions_namaz_words = [
+            "namaz", "prayer", "pray", "offered", "azan", "fajr", "dhuhr", "zuhr", "maghrib",
+            "isha", "ate food", "had lunch", "already done", "i am back", "im back",
+        ]
+        .iter()
+        .any(|k| low.contains(k));
+
+        let active_prayer = if let Some((p, _)) = self.pending_namaz_prompt {
+            Some(p)
+        } else if let Some(PauseState::Namaz { prayer, .. }) = self.pause {
+            Some(prayer)
+        } else if mentions_namaz_words {
+            let pt = namaz::compute_jafari_times(today, &self.location);
+            pt.active_grace_prayer(now_min).map(|(p, _)| p).or_else(|| {
+                if low.contains("fajr") {
+                    Some(PrayerName::Fajr)
+                } else if low.contains("maghrib") {
+                    Some(PrayerName::Maghrib)
+                } else if low.contains("isha") {
+                    Some(PrayerName::Isha)
+                } else {
+                    Some(PrayerName::Dhuhr)
+                }
+            })
+        } else {
+            None
+        };
+
+        let prayer = active_prayer?;
+        if self.pending_namaz_prompt.is_none() && !mentions_namaz_words && !matches!(self.pause, Some(PauseState::Namaz { .. })) {
+            return None;
+        }
+
+        let is_done = ["already", "done", "offered", "prayed", "ate", "finished", "completed", "back", "resume"]
+            .iter()
+            .any(|k| low.contains(k));
+        let is_going = ["going", "pause", "wait", "heading", "break", "later", "now"]
+            .iter()
+            .any(|k| low.contains(k))
+            && !is_done;
+        let is_skip = ["skip", "exempt", "travel"].iter().any(|k| low.contains(k));
+
+        if is_done {
+            mem.mark_namaz_completed(&today_str, prayer.label());
+            self.pending_namaz_prompt = None;
+            if matches!(self.pause, Some(PauseState::Namaz { .. })) {
+                self.pause = None;
+            }
+            self.block_started = Instant::now();
+            self.save_state(mem);
+            let msg = format!(
+                "Alhamdulillah — marked {} Namaz{} as completed today. Study Mode stays locked in; let's crush this block!",
+                prayer.label(),
+                if prayer.is_afternoon_lunch() && low.contains("ate") {
+                    " and lunch"
+                } else {
+                    ""
+                }
+            );
+            return Some((
+                msg.clone(),
+                vec![
+                    format!("Prayer Log ({}): {} Completed", today_str, prayer.label()),
+                    msg,
+                ],
+            ));
+        }
+
+        if is_going {
+            let afternoon = prayer.is_afternoon_lunch();
+            let min_pause_secs = if afternoon { 45 * 60 } else { 15 * 60 };
+            self.pending_namaz_prompt = None;
+            self.last_namaz_paused = Some((today, prayer));
+            self.pause = Some(PauseState::Namaz {
+                prayer,
+                started_epoch: now_epoch,
+                min_until_epoch: now_epoch + min_pause_secs,
+                is_afternoon_lunch: afternoon,
+            });
+            let subj = self.lecture.as_ref().map(|l| l.subject.label()).unwrap_or("General NEET");
+            mem.record_study_analytics(&today_str, subj, 0, 0, 0, 1);
+            self.save_state(mem);
+            let msg = if afternoon {
+                format!(
+                    "Paused cleanly for {} Namaz and lunch (at least 45 minutes). Say 'already done' or 'I am back' when finished.",
+                    prayer.label()
+                )
+            } else {
+                format!(
+                    "Paused cleanly for {} Namaz. Say 'already done' or 'I am back' whenever you return!",
+                    prayer.label()
+                )
+            };
+            return Some((
+                msg.clone(),
+                vec![
+                    format!("Study Paused: {} Namaz", prayer.label()),
+                    msg,
+                ],
+            ));
+        }
+
+        if is_skip {
+            mem.mark_namaz_skipped(&today_str, prayer.label(), reply.trim());
+            self.pending_namaz_prompt = None;
+            self.save_state(mem);
+            let msg = format!(
+                "Noted for {} ({}). Continuing focus block cleanly.",
+                prayer.label(),
+                today_str
+            );
+            return Some((msg.clone(), vec![msg]));
+        }
+
+        None
     }
 
     pub fn anchor_best_open_lecture(&mut self) {
@@ -831,8 +1023,11 @@ impl StudyModeEngine {
                 None
             }
             ForegroundKind::DistractionBrowser(reason) => {
-                safe_close_or_deflect_browser_tab(hwnd_raw, tab_count);
-                let _ = self.focus_lecture();
+                if !cfg!(test) {
+                    let _ = crate::media_ctrl::execute_media_action(crate::media_ctrl::MediaAction::Pause);
+                    safe_close_or_deflect_browser_tab(hwnd_raw, tab_count);
+                    let _ = self.focus_lecture();
+                }
                 let msg = format!(
                     "Closed distracting tab ({}). Getting you right back to your NEET lecture!",
                     reason
@@ -846,12 +1041,15 @@ impl StudyModeEngine {
                 })
             }
             ForegroundKind::DistractionApp(reason) => {
-                unsafe {
-                    ShowWindow(hwnd_raw as HWND, SW_MINIMIZE);
+                if !cfg!(test) {
+                    let _ = crate::media_ctrl::execute_media_action(crate::media_ctrl::MediaAction::Pause);
+                    unsafe {
+                        ShowWindow(hwnd_raw as HWND, SW_MINIMIZE);
+                    }
+                    let _ = self.focus_lecture();
                 }
-                let _ = self.focus_lecture();
                 let msg = format!(
-                    "Minimized distracting app ({}). Stay locked in on your studies!",
+                    "Paused & minimized distracting app ({}). Stay locked in on your studies!",
                     reason
                 );
                 Some(GuardNotification {
@@ -866,13 +1064,20 @@ impl StudyModeEngine {
     }
 
     /// 1-second tick while Study Mode is active: drains async STA UIA results (< 150 ms response),
-    /// tracks analytics, Namaz auto-pause, hydration, breaks, and Google grace timer.
+    /// tracks analytics, Namaz auto-pause / active-grace alerts, hydration, breaks, and Google grace timer.
     pub fn tick(&mut self, mem: &MemoryStore) -> Option<GuardNotification> {
+        self.tick_at(mem, Local::now())
+    }
+
+    pub fn tick_at(
+        &mut self,
+        mem: &MemoryStore,
+        now: chrono::DateTime<Local>,
+    ) -> Option<GuardNotification> {
         if !self.active {
             return None;
         }
 
-        let now = Local::now();
         let today = now.date_naive();
         let today_str = today.format("%Y-%m-%d").to_string();
         if today != self.last_date {
@@ -886,6 +1091,7 @@ impl StudyModeEngine {
             .as_ref()
             .map(|l| l.subject.label())
             .unwrap_or("General NEET");
+        let eff_whitelist = self.effective_whitelist();
 
         // Drain async STA UIA probe results (never stalls UI or worker!)
         let esc_terms: Vec<String> = self
@@ -923,7 +1129,7 @@ impl StudyModeEngine {
                         &res.exe,
                         &res.title,
                         &res.url_hint,
-                        &self.whitelist_terms,
+                        &eff_whitelist,
                         &esc_terms,
                     );
                     if matches!(
@@ -947,8 +1153,32 @@ impl StudyModeEngine {
             }
         }
 
-        // 1. Offline Shia Ithna Ashari (Jafari) Namaz Check
+        // 1. Offline Shia Ithna Ashari (Jafari) Namaz Check (Pre-alert, Exact Azan, + Active Grace Window!)
         let pt = namaz::compute_jafari_times(today, &self.location);
+        if self.pause.is_none() {
+            if let Some((grace_prayer, elapsed)) = pt.active_grace_prayer(now_min) {
+                if elapsed >= 2
+                    && !mem.is_namaz_handled_today(&today_str, grace_prayer.label())
+                    && self.last_namaz_grace_prompted != Some((today, grace_prayer))
+                {
+                    self.pending_namaz_prompt = Some((grace_prayer, elapsed));
+                    self.last_namaz_grace_prompted = Some((today, grace_prayer));
+                    let msg = format!(
+                        "Heads up — it's already {} minutes past {} Azan! Have you finished {} yet? Reply 'already done' / 'ate and offered', or 'going now' to pause.",
+                        elapsed,
+                        grace_prayer.label(),
+                        grace_prayer.label()
+                    );
+                    return Some(GuardNotification {
+                        status_line: format!("{} Window ({}m past Azan)", grace_prayer.label(), elapsed),
+                        spoken_alert: Some(msg.clone()),
+                        drawer_title: Some(format!("{} Namaz Confirmation", grace_prayer.label())),
+                        drawer_lines: vec![msg],
+                        return_to_lecture: false,
+                    });
+                }
+            }
+        }
         for (prayer, p_min) in pt.obligatory_slots() {
             if p_min >= 5 && now_min == p_min - 5 && self.last_namaz_prealert != Some((today, prayer)) {
                 self.last_namaz_prealert = Some((today, prayer));
@@ -1220,13 +1450,24 @@ pub fn classify_foreground(
         };
     }
 
-    // 2. Lecture Anchor: Physics Wallah or Study-relevant YouTube
-    if ul.contains("pw.live") || tl.contains("physics wallah") || tl.contains("pw skills") || tl.contains("pw ") {
-        return ForegroundKind::LectureAnchor;
+    // 2. Lecture Anchor: Verified Study Platforms or Study-relevant YouTube
+    for edu_domain in [
+        "pw.live", "ncert.nic.in", "nta.ac.in", "allen.ac.in", "aakash.ac.in",
+        "unacademy.com", "khanacademy.org", "vedantu.com", "byjus.com", "toppr.com",
+        "doubtnut.com", "embibe.com", "sarthaks.com", "physics wallah", "pw skills",
+    ] {
+        if ul.contains(edu_domain) || tl.contains(edu_domain) {
+            return ForegroundKind::LectureAnchor;
+        }
     }
-    if ul.contains("youtube.com") || tl.contains("- youtube") {
-        if ul.contains("youtube.com/shorts") || tl.contains("#shorts") || tl.contains("shorts") {
-            return ForegroundKind::DistractionBrowser("YouTube Shorts".into());
+    if ul.contains("youtube.com") || ul.contains("youtu.be") || tl.contains("- youtube") {
+        if ul.contains("youtube.com/shorts")
+            || tl.contains("#shorts")
+            || tl.contains("shorts")
+            || tl.trim() == "youtube"
+            || ul.trim_end_matches('/') == "https://www.youtube.com"
+        {
+            return ForegroundKind::DistractionBrowser("YouTube Feed/Shorts".into());
         }
         if matches!(
             classify_study_relevance(&tl, whitelist),
@@ -1237,52 +1478,87 @@ pub fn classify_foreground(
         return ForegroundKind::DistractionBrowser("Non-study YouTube video".into());
     }
 
-    // 3. Google Research Grace Period
-    if (ul.contains("google.") || tl.contains("- google search"))
-        && !ul.contains("udm=50")
-        && !tl.contains("ai mode")
+    // 3. Google Search — Strictly Topic-Verified! Unrelated random searches are BLOCKED immediately!
+    if (ul.contains("google.") && (ul.contains("/search") || ul.contains("q=")))
+        || tl.contains("- google search")
     {
-        return ForegroundKind::GoogleResearch(title.to_string());
+        if !ul.contains("udm=50") && !tl.contains("ai mode") {
+            let query_text = extract_google_query_text(title, url_hint);
+            if query_text.trim().is_empty() {
+                return ForegroundKind::GoogleResearch(title.to_string());
+            }
+            match classify_study_relevance(&query_text, whitelist) {
+                RelevanceVerdict::StudyRelevant => {
+                    return ForegroundKind::GoogleResearch(query_text);
+                }
+                _ => {
+                    let preview: String = query_text.chars().take(36).collect();
+                    return ForegroundKind::DistractionBrowser(format!(
+                        "Unrelated Google search '{}'",
+                        preview
+                    ));
+                }
+            }
+        }
     }
 
-    // 4. Dedicated Study / Productivity Apps (strictly distinguish distracting sites in browser!)
+    // 4. STRICT DEFAULT-DENY BROWSER ALLOWLIST
     if is_browser_exe(&el) {
-        for bad in [
-            "github.com",
-            "github",
-            "reddit",
-            "instagram",
-            "twitter",
-            "x.com",
-            "facebook",
-            "tiktok",
-            "netflix",
-            "crunchyroll",
-            "hianime",
-            "twitch",
-            "discord.com",
-            "steampowered",
-            "9gag",
-            "hotstar",
+        for approved_ref in [
+            "wikipedia.org",
+            "wiktionary.org",
+            "pubchem.ncbi",
+            "arxiv.org",
+            "libretexts.org",
+            "hyperphysics",
+            "chemguide",
+            "britannica.com",
         ] {
-            if combined.contains(bad) {
-                return ForegroundKind::DistractionBrowser(bad.to_string());
+            if ul.contains(approved_ref) || tl.contains(approved_ref) {
+                return ForegroundKind::StudyApp;
             }
         }
         if tl.contains(".pdf")
-            || matches!(
-                classify_study_relevance(&tl, whitelist),
-                RelevanceVerdict::StudyRelevant
-            )
+            || ul.starts_with("file:///")
+            || tl == "new tab"
+            || ul.starts_with("about:blank")
         {
             return ForegroundKind::StudyApp;
         }
-        if matches!(classify_study_relevance(&tl, whitelist), RelevanceVerdict::OffTopic(r) if !r.is_empty()) {
-            return ForegroundKind::DistractionBrowser("Distracting site".into());
+        if matches!(
+            classify_study_relevance(&tl, whitelist),
+            RelevanceVerdict::StudyRelevant
+        ) {
+            return ForegroundKind::StudyApp;
         }
-        return ForegroundKind::StudyApp;
+        let reason = extract_domain_or_title_label(url_hint, title);
+        return ForegroundKind::DistractionBrowser(reason);
     }
 
+    // 5. Desktop Media Players — Strictly Block Unless Explicitly Studying a Lecture File
+    let media_exes = [
+        "vlc.exe",
+        "mpc-hc.exe",
+        "mpc-hc64.exe",
+        "potplayermini64.exe",
+        "potplayer.exe",
+        "mpv.exe",
+        "spotify.exe",
+        "wmplayer.exe",
+        "video.ui.exe",
+        "music.ui.exe",
+        "cone.exe",
+    ];
+    if media_exes.contains(&el.as_str()) {
+        if whitelist.iter().any(|w| combined.contains(w))
+            || matches!(classify_study_relevance(&tl, whitelist), RelevanceVerdict::StudyRelevant)
+        {
+            return ForegroundKind::StudyApp;
+        }
+        return ForegroundKind::DistractionApp(el.trim_end_matches(".exe").to_string());
+    }
+
+    // 6. Explicit Verified Study & Productivity Applications
     if matches!(
         el.as_str(),
         "wordcraft.exe"
@@ -1294,32 +1570,28 @@ pub fn classify_foreground(
             | "onenote.exe"
             | "acrobat.exe"
             | "sumatrapdf.exe"
+            | "foxitpdfreader.exe"
+            | "xournalpp.exe"
     ) || tl.contains(".pdf")
         || tl.contains("ncert")
         || tl.contains("neet")
         || tl.contains("jee")
+        || whitelist.iter().any(|w| combined.contains(w))
+        || matches!(classify_study_relevance(&tl, whitelist), RelevanceVerdict::StudyRelevant)
     {
         return ForegroundKind::StudyApp;
     }
 
-    for bad_exe in [
-        "discord.exe",
-        "steam.exe",
-        "steamwebhelper.exe",
-        "epicgameslauncher.exe",
-        "spotify.exe",
-        "valorant.exe",
-        "riotclientservices.exe",
-        "telegram.exe",
-        "whatsapp.exe",
-        "code.exe",
-    ] {
-        if el == bad_exe {
-            return ForegroundKind::DistractionApp(bad_exe.trim_end_matches(".exe").into());
-        }
+    // Brief harmless OS shell transient focus (explorer / taskbar)
+    if matches!(
+        el.as_str(),
+        "explorer.exe" | "shellexperiencehost.exe" | "searchhost.exe" | "lockapp.exe"
+    ) {
+        return ForegroundKind::StudyApp;
     }
 
-    ForegroundKind::StudyApp
+    // 7. STRICT DEFAULT-DENY DESKTOP APPS (games, chats, coding distractions, unknown media)
+    ForegroundKind::DistractionApp(el.trim_end_matches(".exe").to_string())
 }
 
 pub fn detect_external_ai_tool(exe_low: &str, title_low: &str, url_low: &str) -> Option<String> {
@@ -1370,16 +1642,22 @@ pub fn classify_study_relevance(text: &str, whitelist: &[String]) -> RelevanceVe
         "rubisco", "operon", "pcr", "nephron", "cardiac", "genetics", "mendel", "evolution",
         "formula", "equation", "solve", "calculate", "derive", "derivative", "integral", "matrix",
         "logarithm", "trigonometry", "vector", "probability", "reaction", "catalyst", "isomer",
+        "quantum", "schrodinger", "heisenberg", "de broglie", "mitochondria", "chloroplast",
+        "chromosome", "enzyme", "hormone", "kidney", "neuron", "synapse", "benzene", "alkane",
+        "alkene", "ester", "sn1", "sn2", "iupac", "ohm", "coulomb", "gauss", "ampere",
+        "torque", "momentum", "wavelength", "frequency", "photon", "diode", "transistor",
+        "cell", "tissue", "atom", "molecule", "mole", "redox", "acid", "base",
         "study", "notes", "pomodoro", "namaz", "prayer", "fajr", "dhuhr", "maghrib", "isha",
         "water", "hydration", "im back", "i am back", "volume", "pause", "skip intro", "quiz",
         "emergency unlock",
     ];
     let distraction_terms = [
-        "joke", "roast", "meme", "memes", "gossip", "movie", "trailer", "song", "lyrics",
-        "anime", "crunchyroll", "gaming", "gameplay", "valorant", "minecraft", "gta", "fortnite",
+        "joke", "roast", "meme", "memes", "gossip", "movie", "movies", "trailer", "song", "lyrics",
+        "anime", "crunchyroll", "hianime", "gaming", "gameplay", "valorant", "minecraft", "gta", "fortnite",
         "storytime", "write a story", "play a game", "riddle", "horoscope", "astrology",
-        "cricket score", "ipl score", "netflix", "funny video", "prank", "vlog", "tiktok",
+        "cricket", "ipl", "netflix", "funny", "prank", "vlog", "tiktok",
         "reels", "shorts", "smash", "dating", "girlfriend", "who won", "celebrity", "music video",
+        "weather", "recipe", "shopping", "iphone", "reddit", "instagram", "streamers",
     ];
 
     let mut study_score = 0i32;
@@ -1424,6 +1702,61 @@ fn is_browser_exe(exe_low: &str) -> bool {
 
 fn is_ai_exe(exe_low: &str) -> bool {
     matches!(exe_low, "chatgpt.exe" | "claude.exe" | "antigravity.exe" | "copilot.exe")
+}
+
+fn url_decode_q(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+        } else if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex, 16) {
+                    out.push(val);
+                    i += 3;
+                    continue;
+                }
+            }
+            out.push(bytes[i]);
+            i += 1;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+pub fn extract_google_query_text(title: &str, url_hint: &str) -> String {
+    for pat in ["?q=", "&q="] {
+        if let Some(pos) = url_hint.find(pat) {
+            let after = &url_hint[pos + pat.len()..];
+            let end = after.find('&').unwrap_or(after.len());
+            let decoded = url_decode_q(&after[..end]);
+            if !decoded.trim().is_empty() {
+                return decoded.trim().to_string();
+            }
+        }
+    }
+    let tl = title.to_lowercase();
+    if let Some(pos) = tl.find(" - google search") {
+        return title[..pos].trim().to_string();
+    }
+    String::new()
+}
+
+fn extract_domain_or_title_label(url_hint: &str, title: &str) -> String {
+    if let Some(rest) = url_hint.split("://").nth(1) {
+        let host = rest.split('/').next().unwrap_or(rest).trim();
+        if !host.is_empty() {
+            return host.to_string();
+        }
+    }
+    let clean: String = title.trim().chars().take(36).collect();
+    if clean.is_empty() { "Non-study site".into() } else { clean }
 }
 
 fn enumerate_visible_windows() -> Vec<(isize, String, String)> {
@@ -1817,6 +2150,105 @@ mod tests {
         assert!(eng.complete_emergency_unlock(&code, &mem).is_ok());
         assert!(!eng.active);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_strict_default_deny_google_media_and_websites() {
+        // Unrelated websites (never seen before, not in explicit study allowlist) MUST be blocked!
+        assert!(matches!(
+            classify_foreground("zen.exe", "Solo Leveling Episode 12 - HiAnime", "https://hianime.to/watch/solo-leveling", &[], &[]),
+            ForegroundKind::DistractionBrowser(_)
+        ));
+        assert!(matches!(
+            classify_foreground("chrome.exe", "Random Tech News Portal", "https://some-random-blog.example/news", &[], &[]),
+            ForegroundKind::DistractionBrowser(_)
+        ));
+        // Random non-study Google search MUST be blocked immediately!
+        assert!(matches!(
+            classify_foreground("zen.exe", "best anime 2026 - Google Search", "https://www.google.com/search?q=best+anime+2026", &[], &[]),
+            ForegroundKind::DistractionBrowser(_)
+        ));
+        // Unrelated neutral Google query without study context MUST also be blocked!
+        assert!(matches!(
+            classify_foreground("chrome.exe", "weather in mumbai - Google Search", "https://www.google.com/search?q=best+coffee+shops", &[], &[]),
+            ForegroundKind::DistractionBrowser(_)
+        ));
+        // Study-relevant Google search IS allowed under research grace period!
+        assert!(matches!(
+            classify_foreground("zen.exe", "kirchhoff junction rule - Google Search", "https://www.google.com/search?q=kirchhoff+law+circuit", &[], &[]),
+            ForegroundKind::GoogleResearch(_)
+        ));
+        // Non-study media player MUST be blocked; study-titled lecture video is allowed!
+        assert!(matches!(
+            classify_foreground("vlc.exe", "Jujutsu_Kaisen_E04.mkv - VLC media player", "", &[], &[]),
+            ForegroundKind::DistractionApp(_)
+        ));
+        assert_eq!(
+            classify_foreground("vlc.exe", "Electrostatics_Physics_Lecture_02.mp4 - VLC media player", "", &[], &[]),
+            ForegroundKind::StudyApp
+        );
+    }
+
+    #[test]
+    fn test_active_namaz_grace_window_and_natural_replies() {
+        use chrono::TimeZone;
+        let dir = std::env::temp_dir().join("friday_namaz_grace_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+        let mem = MemoryStore::open(Path::new(":memory:")).unwrap();
+        let paths = AppPaths {
+            exe_dir: dir.clone(),
+            data_dir: dir.clone(),
+            db_path: dir.join("namaz_test.db"),
+            vault_path: dir.join("vault.zst"),
+            notes_dir: dir.join("notes"),
+        };
+        let mut eng = StudyModeEngine::load_from_memory(&mem);
+        eng.location = namaz::lookup_offline_city("Lucknow").unwrap();
+        let d = NaiveDate::from_ymd_opt(2026, 6, 21).unwrap();
+        let pt = namaz::compute_jafari_times(d, &eng.location);
+
+        // Simulate enabling Study Mode 22 minutes AFTER Dhuhr Azan!
+        let fake_min = pt.dhuhr_min + 22;
+        let fake_dt = Local
+            .with_ymd_and_hms(2026, 6, 21, fake_min / 60, fake_min % 60, 0)
+            .unwrap();
+        let lines = eng.enable_at(&mem, &paths, fake_dt, false);
+        assert!(
+            lines.iter().any(|l| l.contains("22 minutes past Dhuhr")),
+            "Expected active Dhuhr alert, got: {:?}",
+            lines
+        );
+        assert_eq!(eng.pending_namaz_prompt, Some((PrayerName::Dhuhr, 22)));
+
+        // Natural reply: "I already ate food and offered namaz"
+        let resp = eng
+            .handle_namaz_reply("I already ate food and offered namaz", &mem, fake_dt)
+            .unwrap();
+        assert!(resp.0.contains("Dhuhr Namaz"));
+        assert!(eng.pending_namaz_prompt.is_none());
+        assert!(eng.pause.is_none());
+        assert!(mem.is_namaz_handled_today("2026-06-21", "Dhuhr"));
+
+        // Turning off & re-enabling same day should NOT nag again for Dhuhr!
+        eng.disable_legitimately(&mem);
+        let lines2 = eng.enable_at(&mem, &paths, fake_dt, false);
+        assert!(!lines2.iter().any(|l| l.contains("minutes past Dhuhr")));
+
+        // Maghrib active window (+10m): user replies "going now" -> enters PauseState::Namaz!
+        let mag_min = pt.maghrib_min + 10;
+        let mag_dt = Local
+            .with_ymd_and_hms(2026, 6, 21, mag_min / 60, mag_min % 60, 0)
+            .unwrap();
+        let mag_lines = eng.enable_at(&mem, &paths, mag_dt, false);
+        assert!(mag_lines.iter().any(|l| l.contains("10 minutes past Maghrib")));
+        let go_resp = eng.handle_namaz_reply("going now", &mem, mag_dt).unwrap();
+        assert!(go_resp.0.contains("Maghrib"));
+        assert!(matches!(eng.pause, Some(PauseState::Namaz { prayer: PrayerName::Maghrib, .. })));
+
+        drop(eng);
+        drop(mem);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

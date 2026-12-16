@@ -551,6 +551,72 @@ fn glyph_5x7(ch: char) -> [u8; 7] {
     }
 }
 
+pub fn encode_png_from_bgra(bgra: &[u8], w: u32, h: u32) -> Result<Vec<u8>> {
+    encode_bgra_to_png(bgra, w, h)
+}
+
+fn hex_to_bgra(hex: &str, fallback: [u8; 4]) -> [u8; 4] {
+    let clean = hex.trim().trim_start_matches('#');
+    if clean.len() == 6 {
+        if let (Ok(r), Ok(g), Ok(b)) = (
+            u8::from_str_radix(&clean[0..2], 16),
+            u8::from_str_radix(&clean[2..4], 16),
+            u8::from_str_radix(&clean[4..6], 16),
+        ) {
+            return [b, g, r, 255];
+        }
+    }
+    fallback
+}
+
+/// Pure-Rust crisp geometric radial backdrop PNG (used when web hero image is unavailable/offline
+/// so `svg-mask-morph` silhouettes always reveal rich contrast layers cleanly).
+pub fn generate_hero_backdrop_png(
+    title: &str,
+    hero_hex: &str,
+    accent_hex: &str,
+    alt_accent_hex: &str,
+) -> Result<FetchedMediaImage> {
+    let w = 1280u32;
+    let h = 720u32;
+    let bg = hex_to_bgra(hero_hex, [15, 23, 42, 255]);
+    let acc1 = hex_to_bgra(accent_hex, [238, 211, 34, 255]);
+    let acc2 = hex_to_bgra(alt_accent_hex, [11, 158, 245, 255]);
+
+    let mut data = vec![0u8; (w * h * 4) as usize];
+    for y in 0..h {
+        let ny = y as f64 / h as f64;
+        for x in 0..w {
+            let nx = x as f64 / w as f64;
+            let dx = nx - 0.5;
+            let dy = ny - 0.48;
+            let dist = (dx * dx + dy * dy).sqrt();
+            let glow = (1.0 - (dist * 1.45).min(1.0)).powf(1.8);
+            let wave = (((nx * 14.0).sin() * (ny * 9.0).cos()) * 0.5 + 0.5).powf(2.0) * 0.35;
+            let sweep = ((nx * 0.65 + (1.0 - ny) * 0.35) * glow).clamp(0.0, 1.0);
+
+            let idx = ((y * w + x) * 4) as usize;
+            for ch in 0..3 {
+                let base = bg[ch] as f64;
+                let tint = acc1[ch] as f64 * sweep + acc2[ch] as f64 * (wave * glow);
+                data[idx + ch] = (base * (1.0 - 0.45 * sweep) + tint * 0.88).clamp(0.0, 255.0) as u8;
+            }
+            data[idx + 3] = 255;
+        }
+    }
+
+    let png = encode_bgra_to_png(&data, w, h)?;
+    Ok(FetchedMediaImage {
+        title: format!("{} Visual Backdrop", title),
+        caption: format!("Algorithmic Theme Backdrop — {}", title),
+        source_name: "F.R.I.D.A.Y. Generative Theme Engine".into(),
+        source_url: String::new(),
+        png_bytes: png,
+        width: w,
+        height: h,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
